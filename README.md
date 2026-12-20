@@ -143,7 +143,10 @@ with a live token estimate:
 - **Full:** everything verbatim.
 - **Customize:** set each of those numbers yourself.
 
-On a long real session these came to about 19k, 67k and 665k tokens. The
+On a long real session these came to about 19k, 67k and 665k tokens. Free-tier models (such as OpenCode's `…-free` models) refuse requests that
+long, and the agent resends the whole history with every message, so when
+OpenCode's current model is a free one the dialog picks Lean and warns above
+about 25k tokens (the CLI prints the same warning). The
 model's private reasoning never moves between agents: providers sign or
 encrypt it, and the target would reject it. CLI: `msess move <key> --to codex
 --preset lean|balanced|full [--results N] [--images N] [--dry-run]`.

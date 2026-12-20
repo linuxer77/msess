@@ -18,7 +18,7 @@ const agents: AgentInfo[] = [
 }));
 const models = ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.3-astra', 'deepseek-v3.2', 'gemini-3-pro', 'gpt-5.2', 'grok-code-fast-1'];
 const projects = [
-  ['atlas-api', 'Add retry logic to the API client', 'feat/retry-logic', 'src/http/client.ts'],
+  ['atlas-api', 'Fix retries for expired tokens', 'feat/retry-logic', 'src/http/client.ts'],
   ['orbit-web', 'Refactor the navigation sidebar', 'main', 'src/ui/Sidebar.tsx'],
   ['dotfiles', 'Fix tmux pane keybindings', 'main', 'tmux.conf'],
   ['relay', 'Debug websocket reconnects', 'fix/reconnect', 'lib/socket.rs'],
@@ -76,10 +76,10 @@ function createSummary(i: number, agent: number, time: number): SessionSummary {
     location: '/home/alex/.' + agents[agent].id + '/sessions/' + id + '.jsonl', parentId: null,
     // Sizes span bytes to hundreds of MB, like real agent stores; a few
     // OpenCode rows stay unmeasured (null) as they do right after launch.
-    size: agents[agent].harness === 'opencode' && i % 9 === 4 ? null : Math.round(((i * 7919) % 1000) ** 2.6 / 3 + 2400 + (i % 5) * 900),
+    size: i === 0 ? 138240 : i === 9 ? 768 * 1024 ** 2 : i === 13 ? 512 * 1024 ** 2 : agents[agent].harness === 'opencode' && i % 9 === 4 ? null : Math.round(((i * 7919) % 1000) ** 2.6 / 3 + 2400 + (i % 5) * 900),
     originalTitle: null,
-    pinned: i === 2 || i === 9,
-    tags: i % 11 === 0 ? ['auth', 'backend'] : i % 13 === 5 ? ['perf'] : i === 2 ? ['release'] : [],
+    pinned: false,
+    tags: i !== 0 && i % 11 === 0 ? ['auth', 'backend'] : i % 13 === 5 ? ['perf'] : i === 2 ? ['release'] : [],
     note: i === 9 ? 'Pick up from the failing retry test; Codex has the latest diff.' : null,
   };
 }
@@ -92,7 +92,7 @@ for (let i = 0; i < 120; i++) {
   const minutes = [2, 14, 38, 62, 125, 181, 265, 360, 480, 655, 844, 1110][i] ?? 1450 + (i - 12) * 310;
   sessions.push({
     summary: createSummary(i, a, base - minutes * 60000),
-    seed: i, start: 0, count: i === 3 ? 648 : 12 * (i === 0 ? 4 : 1 + (i * 7) % 10)
+    seed: i, start: 0, count: i === 3 ? 648 : i === 0 ? 20 : 12 * (1 + (i * 7) % 10)
   });
 }
 function lookup(key: string) {
@@ -131,6 +131,12 @@ function message(r: RecordData, index: number, full = false): MessageItem {
   });
   const requests = ['Check the edge cases before we merge.', 'Can you add a regression test for that?', 'Review the patch and simplify it.', 'Run the full suite and summarize any failures.', 'Update the docs with an example.'];
   const blocks = (): BlockView[] => {
+    // Three distinct message matches, including the interrupted HTTP task.
+    if (r.seed === 0 && n === 0) return [text('Add retry backoff after a token refresh. Cap it at 3 attempts.')];
+    if (r.seed === 0 && n === 18) return [text('Respect Retry-After on 429s too.')];
+    if (r.seed === 0 && n === 19) return [text("You've hit your usage limit. Resets in 4h 51m.")];
+    if (r.seed === 6 && n === 0) return [text('Use retry backoff when edits fail to sync.')];
+    if (r.seed === 7 && n === 0) return [text('Set retry backoff for failed deployments.')];
     switch (slot) {
       case 0: return [text(retry ? 'Add retry logic with exponential backoff to our API client. Retry on 5xx errors and network failures, up to 3 attempts.' : cycle ? requests[cycle % 5] + ' Focus on ' + file + ' (pass ' + cycle + ').' : (r.summary.title ?? task) + '. Check the current implementation in ' + file + ' first.')];
       case 1: return [
@@ -207,7 +213,7 @@ function transfer(req: TransferRequest): TransferResult {
   scannedAt = iso(Date.now());
   return {
     target: req.target, id: summary.id, key: a >= 2 ? null : summary.key, location: summary.location,
-    resumeCommand: [['claude', '--resume'], ['codex', 'resume'], ['opencode', '--session'], ['agy', 'resume']][a].concat(summary.id),
+    resumeCommand: [['claude', '--resume'], ['claude', '--resume'], ['codex', 'resume'], ['opencode', '--session'], ['agy', 'resume']][a].concat(summary.id),
     cwd: summary.cwd, sourceRemoved, messagesCarried: end - start
   };
 }
@@ -237,6 +243,8 @@ function respond(cmd: string, args: Record<string, unknown>) {
       }
       return s;
     }
+    case 'target_model':
+      return String(args.target).startsWith('opencode') ? { provider: 'opencode', model: 'big-pickle-free', free: true } : null;
     case 'estimate_transfer': {
       const r = lookup(String(args.key)), f = args.fit as FitOptions;
       const [start, end] = (args.range as [number, number] | null) ?? [0, r.count];

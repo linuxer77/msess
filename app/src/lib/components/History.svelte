@@ -18,7 +18,7 @@
   import { ChevronRight } from '@lucide/svelte';
   import { api, errorMessage } from '../api';
   import { compact } from '../format';
-  import { FIT_PRESETS, type FitOptions, type TransferEstimate } from '../types';
+  import { FIT_PRESETS, type FitOptions, type TargetModel, type TransferEstimate } from '../types';
 
   type Preset = keyof typeof FIT_PRESETS;
   const PRESETS: Preset[] = ['lean', 'balanced', 'full'];
@@ -28,7 +28,9 @@
     balanced: 'Recent work in full: the last 12 tool results, older output cut to its first 600 characters, the last 2 images.',
     full: 'Everything, including history the agent had already compacted. Can use a large share of the quota.',
   };
-  let { key, range, fit = $bindable() }: { key: string; range: [number, number] | null; fit: FitOptions } = $props();
+  let { key, range, target, fit = $bindable() }: { key: string; range: [number, number] | null; target: string; fit: FitOptions } = $props();
+  /** Free-tier models refuse long requests; OpenCode's answered 17k tokens and refused ~100k. */
+  const FREE_TIER_TOKENS = 25_000;
 
   let open = $state(false), estimate = $state<TransferEstimate>(), pending = $state(true), error = $state('');
   const preset = $derived(PRESETS.find(p => same(FIT_PRESETS[p], fit)));
@@ -43,10 +45,25 @@
     return value.trim() === '' || Number.isNaN(n) ? null : Math.max(0, n);
   }
 
+  // A free target model starts on Lean. That choice isn't remembered, so the
+  // next move to a paid agent still opens on the user's own preset.
+  let model = $state<TargetModel | null>(null), auto = false, leaned = false;
+  $effect(() => {
+    const t = target;
+    model = null;
+    api.targetModel(t).then(m => {
+      if (t !== target) return;
+      model = m;
+      if (m?.free && !fit.toolNotes) { auto = leaned = true; fit = { ...FIT_PRESETS.lean }; }
+      else if (!m?.free && leaned) { leaned = false; auto = true; fit = remembered(); }
+    }).catch(() => { /* unknown model: no warning */ });
+  });
+  const tooLong = $derived(!!model?.free && !!estimate && estimate.tokens > FREE_TIER_TOKENS);
+
   // Remember the choice; re-estimate when it or the range changes.
   $effect(() => {
     const snapshot = { ...fit }, k = key, r = range ? [...range] as [number, number] : null;
-    remember(snapshot);
+    if (auto) auto = false; else remember(snapshot);
     pending = true;
     const timer = setTimeout(async () => {
       try { estimate = await api.estimateTransfer(k, r, snapshot); error = ''; }
@@ -72,6 +89,15 @@
     {#each PRESETS as p}<button type="button" aria-pressed={preset === p} onclick={() => choose(p)}>{NAMES[p]}</button>{/each}
   </div>
   <p class="about">{preset ? ABOUT[preset] : 'Custom: your own mix below.'}</p>
+  {#if model?.free}
+    <p class={['free', { warn: tooLong }]} role={tooLong ? 'alert' : undefined}>
+      {#if tooLong}
+        This continues on <b>{model.model}</b>, a free model. Free tiers refuse requests this long, and the whole history is resent with every message. Use Lean, or switch to a paid model in the agent first.
+      {:else}
+        Lean picked because this continues on <b>{model.model}</b>, a free model: free tiers refuse long histories.
+      {/if}
+    </p>
+  {/if}
   {#if error}<p class="error" role="alert">{error}</p>
   {:else if estimate}
     <p class={['counts', { pending }]}>{estimate.messages} messages · {estimate.toolCalls} tool calls · {estimate.images} images</p>
@@ -130,6 +156,9 @@
   .stops button[aria-pressed=true]{color:white}
   .about{font-size:12px;line-height:1.5;color:var(--g7);margin-top:8px;min-height:36px}
   .counts{font:12px var(--mono);color:var(--g6);margin-top:6px}
+  .free{font-size:12px;line-height:1.5;color:var(--g7);margin-top:6px;padding:7px 9px;border:1px solid var(--g3);border-radius:3px}
+  .free b{font:500 12px var(--mono);color:var(--g8)}
+  .free.warn{color:white;border-color:var(--g6)}
   .error{font-size:12px;margin-top:6px}
   .toggle{display:flex;align-items:center;gap:5px;margin-top:10px;font-size:12px;color:var(--g7)}
   .toggle :global(svg){transition:transform 120ms}

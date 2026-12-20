@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use msess_core::{
-    AgentInfo, AnnotationPatch, FitOptions, TransferEstimate, ContentHit, DeleteRequest, DeleteResult, Error, Library, MessageItem, Page,
+    AgentInfo, AnnotationPatch, FitOptions, TargetModel, TransferEstimate, ContentHit, DeleteRequest, DeleteResult, Error, Library, MessageItem, Page,
     ProjectInfo, SessionDetail, SessionQuery, SessionSummary, TagInfo, TransferRequest, TransferResult, launch,
     storage,
 };
@@ -343,6 +343,13 @@ async fn delete_sessions(state: State<'_, AppState>, request: DeleteRequest) -> 
     write(&state, move |l| l.delete(&request)).await
 }
 
+/// The model `target` continues a moved session with, when msess can tell
+/// (OpenCode), so the dialog can warn about free-tier limits.
+#[tauri::command]
+fn target_model(target: String) -> Option<TargetModel> {
+    msess_core::agents::target_model(&target)
+}
+
 #[tauri::command]
 async fn transfer(state: State<'_, AppState>, request: TransferRequest) -> CmdResult<TransferResult> {
     write(&state, move |l| l.transfer(&request)).await
@@ -457,6 +464,7 @@ pub fn run() {
             delete_sessions,
             transfer,
             estimate_transfer,
+            target_model,
             open_session,
             open_agent_session,
             get_settings,
