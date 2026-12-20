@@ -92,10 +92,21 @@ pub fn opencode_sizes(ids: &[String]) -> HashMap<String, u64> {
         return out;
     };
     let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM message WHERE session_id = ?1) \
-              + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM part WHERE session_id = ?1)",
-    ) else {
+    // OpenCode 2.6 keeps sessions in `session_message`/`session_part`; the
+    // old `message`/`part` rows of migrated sessions stay on disk too.
+    let present = |table: &str| {
+        conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(()))
+            .is_ok()
+    };
+    let terms: Vec<String> = ["message", "part", "session_message", "session_part"]
+        .into_iter()
+        .filter(|t| present(t))
+        .map(|t| format!("(SELECT COALESCE(SUM(LENGTH(data)), 0) FROM {t} WHERE session_id = ?1)"))
+        .collect();
+    if terms.is_empty() {
+        return out;
+    }
+    let Ok(mut stmt) = conn.prepare(&format!("SELECT {}", terms.join(" + "))) else {
         return out;
     };
     for id in ids {

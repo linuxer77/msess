@@ -888,6 +888,263 @@ fn det_hex(session: &str, i: usize, j: usize) -> String {
         .to_string()
 }
 
+// ── OpenCode 2.6+ storage ("v2") ───────────────────────────────────────
+
+/// `OpenCode` 2.6 moved sessions to `session_v2` + `session_message`: one row
+/// per message with its content inline (`{text, files}` for a prompt,
+/// `{model, content: [reasoning|text|tool], tokens, finish}` for a model
+/// step), plus bookkeeping rows (`idle`, `system`, `model-switched`, …). Its
+/// `session import` takes a document of the same shape. These convert
+/// between it and the v1 export shape the codec reads and writes, so the
+/// codec stays one implementation.
+pub mod v2 {
+    use serde_json::{Map, Value, json};
+
+    use super::{Export, MessageRecord};
+
+    /// A `session_message` row as a v1 record; `None` for bookkeeping rows.
+    pub fn record(kind: &str, id: &str, data: &Value) -> Option<MessageRecord> {
+        let time = data.get("time").cloned().unwrap_or_else(|| json!({}));
+        match kind {
+            "user" => {
+                let mut parts = Vec::new();
+                if let Some(text) = data.get("text").and_then(Value::as_str) {
+                    parts.push(json!({ "type": "text", "text": text }));
+                }
+                for file in data.get("files").and_then(Value::as_array).into_iter().flatten() {
+                    if let (Some(mime), Some(bytes)) = (
+                        file.get("mime").and_then(Value::as_str),
+                        file.get("data").and_then(Value::as_str),
+                    ) {
+                        parts.push(json!({ "type": "file", "mime": mime, "url": format!("data:{mime};base64,{bytes}") }));
+                    }
+                }
+                Some(MessageRecord { info: json!({ "id": id, "role": "user", "time": time }), parts })
+            }
+            // What the agent condensed the history into: kept as a turn so a
+            // reader sees the conversation continue from it.
+            "compaction" => {
+                let summary = data.get("summary").and_then(Value::as_str)?;
+                Some(MessageRecord {
+                    info: json!({ "id": id, "role": "user", "time": time }),
+                    parts: vec![json!({ "type": "text", "text": format!("[OpenCode compacted the conversation here. Summary:]\n\n{summary}") })],
+                })
+            }
+            "assistant" => {
+                let model = data.get("model");
+                let info = json!({
+                    "id": id,
+                    "role": "assistant",
+                    "time": time,
+                    "modelID": model.and_then(|m| m.get("id")).cloned().unwrap_or(Value::Null),
+                    "providerID": model.and_then(|m| m.get("providerID")).cloned().unwrap_or(Value::Null),
+                    "tokens": data.get("tokens").cloned().unwrap_or(Value::Null),
+                    "finish": data.get("finish").cloned().unwrap_or(Value::Null),
+                });
+                let parts = data
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(part_v1)
+                    .collect();
+                Some(MessageRecord { info, parts })
+            }
+            // synthetic (harness nudges), system, idle, model-switched, …
+            _ => None,
+        }
+    }
+
+    fn part_v1(block: &Value) -> Option<Value> {
+        match block.get("type").and_then(Value::as_str)? {
+            kind @ ("text" | "reasoning") => Some(json!({ "type": kind, "text": block.get("text")? })),
+            "tool" => {
+                let name = block.get("name").and_then(Value::as_str)?;
+                let state = block.get("state").cloned().unwrap_or_else(|| json!({}));
+                let input = state.get("input").cloned().unwrap_or_else(|| json!({}));
+                let (tool, input) = match name {
+                    "shell" => ("bash", input),
+                    "read" | "edit" | "write" => (name, rename(input, "path", "filePath")),
+                    other => (other, input),
+                };
+                let status = state.get("status").and_then(Value::as_str).unwrap_or("completed");
+                let mut v1 = Map::new();
+                v1.insert("status".into(), json!(status));
+                v1.insert("input".into(), input);
+                if let Some(metadata) = state.get("metadata") {
+                    v1.insert("metadata".into(), metadata.clone());
+                }
+                if status == "error" {
+                    let message = state
+                        .pointer("/error/message")
+                        .or_else(|| state.get("error"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Tool call failed");
+                    v1.insert("error".into(), json!(message));
+                } else {
+                    v1.insert("output".into(), json!(output_text(&state)));
+                }
+                Some(json!({ "type": "tool", "tool": tool, "callID": block.get("id").cloned().unwrap_or(Value::Null), "state": v1 }))
+            }
+            _ => None,
+        }
+    }
+
+    fn output_text(state: &Value) -> String {
+        let blocks: Vec<&str> = state
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect();
+        if blocks.is_empty() {
+            state.pointer("/metadata/output").and_then(Value::as_str).unwrap_or_default().to_string()
+        } else {
+            blocks.join("\n")
+        }
+    }
+
+    fn rename(mut input: Value, from: &str, to: &str) -> Value {
+        if let Value::Object(map) = &mut input
+            && let Some(v) = map.remove(from)
+        {
+            map.insert(to.into(), v);
+        }
+        input
+    }
+
+    /// A v1 export as the document `opencode session import` (2.6+) takes.
+    pub fn document(export: &Export) -> Value {
+        let info = &export.info;
+        let mut doc_info = Map::new();
+        for key in ["id", "title", "time"] {
+            if let Some(v) = info.get(key) {
+                doc_info.insert(key.into(), v.clone());
+            }
+        }
+        // Required by the importer, which then files the session under the
+        // project of `--directory` (the value itself is replaced).
+        doc_info.insert("projectID".into(), json!("global"));
+        doc_info.insert("agent".into(), json!("build"));
+        doc_info.insert("cost".into(), json!(0));
+        doc_info.insert(
+            "tokens".into(),
+            json!({ "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } }),
+        );
+        if let Some(dir) = info.get("directory").and_then(Value::as_str).filter(|d| !d.is_empty()) {
+            doc_info.insert("location".into(), json!({ "directory": dir }));
+        }
+        let messages = export.messages.iter().filter_map(message_v2).collect::<Vec<_>>();
+        json!({ "info": doc_info, "messages": messages })
+    }
+
+    fn message_v2(record: &MessageRecord) -> Option<Value> {
+        let info = &record.info;
+        let id = info.get("id").cloned().unwrap_or(Value::Null);
+        let created = info.pointer("/time/created").cloned().unwrap_or(json!(0));
+        match info.get("role").and_then(Value::as_str)? {
+            "user" => {
+                let mut texts = Vec::new();
+                let mut files = Vec::new();
+                for part in &record.parts {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("text") if part.get("synthetic").and_then(Value::as_bool) != Some(true) => {
+                            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                texts.push(t);
+                            }
+                        }
+                        Some("file") => {
+                            let mime = part.get("mime").and_then(Value::as_str).unwrap_or_default();
+                            if let Some((_, bytes)) = part
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .and_then(|u| u.split_once(";base64,"))
+                            {
+                                files.push(json!({ "data": bytes, "mime": mime, "source": { "type": "inline" }, "name": "image" }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if texts.is_empty() && files.is_empty() {
+                    return None;
+                }
+                Some(json!({ "id": id, "type": "user", "time": { "created": created }, "text": texts.join("\n\n"), "files": files, "agents": [] }))
+            }
+            "assistant" => {
+                let content: Vec<Value> = record.parts.iter().filter_map(|p| part_v2(p, &created)).collect();
+                if content.is_empty() {
+                    return None;
+                }
+                let mut model = Map::new();
+                if let Some(m) = info.get("modelID").filter(|v| v.as_str().is_some_and(|s| !s.is_empty() && s != "unknown")) {
+                    model.insert("id".into(), m.clone());
+                    model.insert("providerID".into(), info.get("providerID").cloned().unwrap_or(json!("anthropic")));
+                }
+                let mut msg = json!({
+                    "id": id,
+                    "type": "assistant",
+                    "time": { "created": created, "completed": info.pointer("/time/completed").cloned().unwrap_or(created) },
+                    "agent": "build",
+                    "content": content,
+                    "cost": 0,
+                    "tokens": info.get("tokens").cloned().unwrap_or_else(|| json!({ "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } })),
+                    // 2.6 validates this against its own set.
+                    "finish": match info.get("finish").and_then(Value::as_str) {
+                        Some("tool_use" | "tool-calls") => "tool-calls",
+                        Some("length") => "length",
+                        Some("error") => "error",
+                        _ => "stop",
+                    },
+                });
+                if !model.is_empty() {
+                    msg["model"] = Value::Object(model);
+                }
+                Some(msg)
+            }
+            _ => None,
+        }
+    }
+
+    fn part_v2(part: &Value, created: &Value) -> Option<Value> {
+        match part.get("type").and_then(Value::as_str)? {
+            kind @ ("text" | "reasoning") => {
+                let text = part.get("text").and_then(Value::as_str)?;
+                (!text.trim().is_empty()).then(|| json!({ "type": kind, "text": text }))
+            }
+            "tool" => {
+                let tool = part.get("tool").and_then(Value::as_str)?;
+                let state = part.get("state").cloned().unwrap_or_else(|| json!({}));
+                let input = state.get("input").cloned().unwrap_or_else(|| json!({}));
+                let (name, input) = match tool {
+                    "bash" => ("shell", input),
+                    "read" | "edit" | "write" => (tool, rename(input, "filePath", "path")),
+                    other => (other, input),
+                };
+                let mut metadata = state.get("metadata").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+                let v2_state = if state.get("status").and_then(Value::as_str) == Some("error") {
+                    let message = state.get("error").and_then(Value::as_str).unwrap_or("Tool call failed");
+                    json!({ "status": "error", "input": input, "error": { "type": "tool.execution", "message": message } })
+                } else {
+                    let output = state.get("output").and_then(Value::as_str).unwrap_or_default();
+                    metadata["output"] = json!(output);
+                    json!({ "status": "completed", "input": input, "content": [{ "type": "text", "text": output }], "metadata": metadata })
+                };
+                // `time` is required on a tool block.
+                Some(json!({
+                    "type": "tool",
+                    "id": part.get("callID").cloned().unwrap_or(Value::Null),
+                    "name": name,
+                    "state": v2_state,
+                    "time": { "created": created, "completed": created },
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
 // ── store (SQLite) ─────────────────────────────────────────────────────
 
 #[cfg(feature = "opencode")]
@@ -949,6 +1206,22 @@ mod store {
             Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(sqlite_err)
         }
+
+        /// Whether this database uses `OpenCode` 2.6's storage. It migrates
+        /// every session there and stops writing the old tables.
+        fn is_v2(conn: &Connection) -> bool {
+            conn.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_message'",
+                [],
+                |_| Ok(()),
+            )
+            .is_ok()
+        }
+
+        /// The session table the database keeps current.
+        fn session_table(conn: &Connection) -> &'static str {
+            if Self::is_v2(conn) { "session_v2" } else { "session" }
+        }
     }
 
     impl Store for OpenCodeStore {
@@ -959,10 +1232,11 @@ mod store {
             if self.db_path.is_file() {
                 let conn = self.open()?;
                 let mut stmt = conn
-                    .prepare(
+                    .prepare(&format!(
                         "SELECT id, directory, title, version, time_created, model, parent_id \
-                         FROM session WHERE time_archived IS NULL ORDER BY time_created DESC",
-                    )
+                         FROM {} WHERE time_archived IS NULL ORDER BY time_created DESC",
+                        Self::session_table(&conn)
+                    ))
                     .map_err(sqlite_err)?;
                 let rows = stmt
                     .query_map([], |row| {
@@ -1009,7 +1283,28 @@ mod store {
         fn load(&self, reference: &String) -> Result<Transcript<OpenCode>> {
             let conn = self.open()?;
 
-            let (meta, info) = session_row(&conn, reference)?;
+            let (meta, info) = session_row(&conn, Self::session_table(&conn), reference)?;
+            if Self::is_v2(&conn) {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, type, data FROM session_message \
+                         WHERE session_id = ?1 ORDER BY seq",
+                    )
+                    .map_err(sqlite_err)?;
+                let rows: Vec<(String, String, String)> = stmt
+                    .query_map([reference], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(sqlite_err)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(sqlite_err)?;
+                let messages = rows
+                    .iter()
+                    .filter_map(|(id, kind, data)| {
+                        let data: Value = serde_json::from_str(data).ok()?;
+                        super::v2::record(kind, id, &data)
+                    })
+                    .collect();
+                return Ok(Transcript::new(meta, Export { info, messages }));
+            }
 
             let mut msg_stmt = conn
                 .prepare(
@@ -1072,7 +1367,17 @@ mod store {
             use std::io::Write;
             use std::process::{Command, Stdio};
 
-            let export = serde_json::to_string(&transcript.body)?;
+            let v2 = self.db_path.is_file() && self.open().is_ok_and(|c| Self::is_v2(&c));
+            let export = if v2 {
+                serde_json::to_string(&super::v2::document(&transcript.body))?
+            } else {
+                serde_json::to_string(&transcript.body)?
+            };
+            let directory = transcript
+                .meta
+                .cwd
+                .clone()
+                .filter(|d| std::path::Path::new(d).is_dir());
             // A randomized name plus `create_new` keeps the staging file off
             // any predictable, pre-plantable path (and never follows a
             // symlink); 0600 keeps the exported transcript private in a
@@ -1094,9 +1399,16 @@ mod store {
             // builds only know the top-level `import`. Try the new spelling
             // first and fall back when this build doesn't recognize it.
             let run = |args: &[&str]| {
-                Command::new("opencode")
-                    .args(args)
-                    .arg(&tmp)
+                let mut cmd = Command::new("opencode");
+                cmd.args(args);
+                // Only `session import` knows `--directory`; it files the
+                // session under that project.
+                if args.first() == Some(&"session")
+                    && let Some(dir) = &directory
+                {
+                    cmd.arg("--directory").arg(dir);
+                }
+                cmd.arg(&tmp)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -1148,8 +1460,11 @@ mod store {
             let now = chrono::Utc::now().timestamp_millis();
             let updated = conn
                 .execute(
-                    "UPDATE session SET time_archived = ?1 \
-                     WHERE id = ?2 AND time_archived IS NULL",
+                    &format!(
+                        "UPDATE {} SET time_archived = ?1 \
+                         WHERE id = ?2 AND time_archived IS NULL",
+                        Self::session_table(&conn)
+                    ),
                     rusqlite::params![now, reference],
                 )
                 .map_err(sqlite_err)?;
@@ -1166,11 +1481,12 @@ mod store {
         fn fingerprints(&self, refs: &[String]) -> Result<HashMap<String, String>> {
             if self.db_path.is_file() {
                 let conn = self.open()?;
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT session_id, MAX(time_created) FROM message GROUP BY session_id",
-                    )
-                    .map_err(sqlite_err)?;
+                let sql = if Self::is_v2(&conn) {
+                    "SELECT session_id, MAX(time_updated) FROM session_message GROUP BY session_id"
+                } else {
+                    "SELECT session_id, MAX(time_created) FROM message GROUP BY session_id"
+                };
+                let mut stmt = conn.prepare(sql).map_err(sqlite_err)?;
                 let rows = stmt
                     .query_map([], |r| {
                         Ok((
@@ -1193,13 +1509,13 @@ mod store {
         }
     }
 
-    fn session_row(conn: &Connection, id: &str) -> Result<(Meta, Value)> {
+    fn session_row(conn: &Connection, table: &str, id: &str) -> Result<(Meta, Value)> {
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT directory, title, version, time_created, model, slug, time_updated, \
                         parent_id \
-                 FROM session WHERE id = ?1",
-            )
+                 FROM {table} WHERE id = ?1"
+            ))
             .map_err(sqlite_err)?;
         let row = stmt
             .query_row([id], |row| {
