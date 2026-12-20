@@ -195,12 +195,46 @@ export interface TransferRequest {
   mode: TransferMode;
   /** Half-open [start, end) message range; whole session when omitted. */
   range?: [number, number] | null;
-  /**
-   * Carry everything verbatim. Default (false): fitted for continuing —
-   * starts at the source's last compaction summary, shortens old tool output
-   * and drops old images, so the target isn't billed for the whole raw file.
-   */
-  fullHistory?: boolean;
+  /** How much history to carry. Balanced preset when omitted. */
+  fit?: FitOptions;
+}
+
+/**
+ * How much history a moved session carries. The target re-reads all of it
+ * on its first request with nothing cached, so this sets what that costs.
+ * `null` in a count means "all".
+ */
+export interface FitOptions {
+  /** Start at the source's last compaction summary (Claude Code). */
+  fromCompaction: boolean;
+  /** Tool calls become one-line notes ("[Bash: cargo build] → error …"); no outputs. */
+  toolNotes: boolean;
+  /** Tool results, counted from the end, kept in full (up to recentChars). */
+  recentResults: number | null;
+  /** Cap per recent result, characters. */
+  recentChars: number | null;
+  /** Characters kept of each older result (0 = just a "trimmed" marker). */
+  olderChars: number | null;
+  /** Images, counted from the end, kept. */
+  images: number | null;
+}
+
+/** Presets, exactly as the backend defines them. */
+export const FIT_PRESETS: Record<'lean' | 'balanced' | 'full', FitOptions> = {
+  lean: { fromCompaction: true, toolNotes: true, recentResults: 0, recentChars: 24000, olderChars: 600, images: 0 },
+  balanced: { fromCompaction: true, toolNotes: false, recentResults: 12, recentChars: 24000, olderChars: 600, images: 2 },
+  full: { fromCompaction: false, toolNotes: false, recentResults: null, recentChars: null, olderChars: null, images: null },
+};
+
+/** What a move would carry, before it's written (estimate_transfer). */
+export interface TransferEstimate {
+  /** Approximate tokens the target reads on its first request. */
+  tokens: number;
+  /** Same estimate for the whole session carried verbatim. */
+  sourceTokens: number;
+  messages: number;
+  toolCalls: number;
+  images: number;
 }
 
 export interface TransferResult {

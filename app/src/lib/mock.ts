@@ -1,5 +1,5 @@
 import type {
-  AgentInfo, AnnotationPatch, BlockView, ContentHit, DeleteRequest, DeleteResult, MessageItem, ProjectInfo, SessionQuery,
+  AgentInfo, AnnotationPatch, BlockView, ContentHit, DeleteRequest, DeleteResult, FitOptions, TransferEstimate, MessageItem, ProjectInfo, SessionQuery,
   SessionSummary, Settings, TransferRequest, TransferResult
 } from './types';
 
@@ -236,6 +236,18 @@ function respond(cmd: string, args: Record<string, unknown>) {
         s.title = own ?? agentTitle; s.originalTitle = own ? agentTitle : null;
       }
       return s;
+    }
+    case 'estimate_transfer': {
+      const r = lookup(String(args.key)), f = args.fit as FitOptions;
+      const [start, end] = (args.range as [number, number] | null) ?? [0, r.count];
+      const n = end - start, source = r.count * 1450;
+      const fromCut = f.fromCompaction && !args.range ? Math.min(n, 140) : n;
+      const calls = Math.round(fromCut * 0.4);
+      const kept = f.recentResults === null ? calls : Math.min(calls, f.recentResults);
+      const tokens = f.toolNotes ? fromCut * 120 :
+        fromCut * 260 + kept * Math.min(f.recentChars ?? 9000, 9000) / 4 + (calls - kept) * Math.min(f.olderChars ?? 9000, 9000) / 4;
+      const images = f.images === null ? 3 : Math.min(3, f.images);
+      return { tokens: Math.round(Math.min(tokens + images * 1600, source)), sourceTokens: source, messages: f.toolNotes ? Math.round(fromCut / 3) : fromCut, toolCalls: f.toolNotes ? 0 : calls, images } satisfies TransferEstimate;
     }
     case 'delete_sessions': {
       const { keys, force } = args.request as DeleteRequest;

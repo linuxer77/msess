@@ -5,11 +5,12 @@
   import { command, title } from '../format';
   import { lib } from '../state.svelte';
   import type { TransferResult, TransferMode } from '../types';
+  import History, { remembered } from './History.svelte';
   import Mark from './Mark.svelte';
   import Mode from './Mode.svelte';
 
   const s = $derived(lib.source!);
-  let total = $state<number>(), mode = $state<TransferMode>('copy'), full = $state(false), error = $state(''), result = $state<TransferResult>(), copied = $state(false);
+  let total = $state<number>(), mode = $state<TransferMode>('copy'), fit = $state(remembered()), error = $state(''), result = $state<TransferResult>(), copied = $state(false);
   const target = $derived(lib.agents.find(a => a.id === lib.target));
   const count = $derived(lib.selection ? lib.selection[1] - lib.selection[0] : total);
   onMount(async () => {
@@ -32,7 +33,7 @@
         lib.notify('Opened in ' + terminal, false);
         lib.sheet = undefined;
       } else {
-        result = await api.transfer({ key: s.key, target: target.id, mode, range: lib.selection, fullHistory: full });
+        result = await api.transfer({ key: s.key, target: target.id, mode, range: lib.selection, fit: { ...fit } });
         lib.agent = ''; lib.project = ''; lib.tag = ''; lib.pinned = false; lib.filter = '';
         await lib.scan(false, true);
       }
@@ -48,6 +49,8 @@
     }
     if (e.key === 'Enter' && target) {
       if (e.repeat) { e.preventDefault(); return; }
+      // Inside the history controls Enter picks a preset or ends a number, not the move.
+      if (e.target instanceof Element && e.target.closest('.history')) return;
       if (e.target instanceof HTMLButtonElement && !e.target.matches('.primary,[aria-pressed]')) return;
       e.preventDefault(); confirm();
     }
@@ -80,8 +83,7 @@
   {:else}
     <p class="error"><TriangleAlert size={14}/> {s.agent==='opencode'?'Archives':'Removes'} the entire original session in {lib.name(s.agent)}.{lib.selection?' Only the selected messages will carry over.':''}</p>
   {/if}
-  <label class="full"><input type="checkbox" bind:checked={full}/>Carry the full history</label>
-  <p class="detail">{full?'Everything, including what the agent had already compacted and every tool output in full. Uses far more of the target\'s quota.':'Starts from what the agent was working with: its last compaction summary and recent turns. Old tool output is shortened and old images dropped.'}</p>
+  <History key={s.key} range={lib.selection} bind:fit/>
   {#if !target.installed}<p>{target.name} CLI is not installed. Install it before opening the session.</p>{/if}
   {#if count&&count>=500}<p>Long session. Transfer may take a while.</p>{/if}
   <div class="actions">
@@ -105,6 +107,4 @@
   .target span{margin-left:auto;color:var(--g6);font-size:12px}
   .command{display:flex;align-items:center;gap:12px;background:black;border:1px solid var(--g3);padding:10px 14px;margin-top:10px}
   code{user-select:text;overflow-wrap:anywhere;flex:1}
-  .full{display:flex;gap:9px;align-items:baseline;line-height:1.5;margin-top:16px}
-  .detail{font-size:12px;margin:4px 0 0 23px}
 </style>

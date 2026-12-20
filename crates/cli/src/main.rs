@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use msess_core::{Library, SessionQuery, SortKey, TransferMode, TransferRequest, launch};
+use msess_core::{FitOptions, Library, SessionQuery, SortKey, TransferMode, TransferRequest, launch};
 
 #[derive(Parser)]
 #[command(name = "msess", version, about = "Browse and move AI agent sessions between tools")]
@@ -110,9 +110,22 @@ enum Cmd {
         range: Option<(usize, usize)>,
         /// Carry everything verbatim, including history the source agent had
         /// already compacted and old tool output in full (uses far more of the
-        /// target's quota).
+        /// target's quota). Same as `--preset full`.
         #[arg(long)]
         full_history: bool,
+        /// How much history to carry: lean (conversation plus one-line notes
+        /// of what tools did), balanced (default), or full.
+        #[arg(long, value_parser = ["lean", "balanced", "full"])]
+        preset: Option<String>,
+        /// Tool results, counted from the end, kept in full.
+        #[arg(long)]
+        results: Option<usize>,
+        /// Images, counted from the end, that are kept.
+        #[arg(long)]
+        images: Option<usize>,
+        /// Show what the move would carry (tokens, calls, images) and stop.
+        #[arg(long)]
+        dry_run: bool,
         /// Open the new session in a terminal afterwards.
         #[arg(long)]
         open: bool,
@@ -244,9 +257,35 @@ fn run(cli: Cli) -> msess_core::Result<()> {
                 }
             }
         }),
-        Cmd::Move { key, to, remove_source, range, full_history, open } => {
+        Cmd::Move { key, to, remove_source, range, full_history, preset, results, images, dry_run, open } => {
             let mode = if remove_source { TransferMode::Move } else { TransferMode::Copy };
-            let result = lib.transfer(&TransferRequest { key, target: to, mode, range, full_history })?;
+            let mut fit = match preset.as_deref() {
+                Some("lean") => FitOptions::lean(),
+                Some("full") => FitOptions::full(),
+                _ if full_history => FitOptions::full(),
+                _ => FitOptions::default(),
+            };
+            if results.is_some() {
+                fit.recent_results = results;
+            }
+            if images.is_some() {
+                fit.images = images;
+            }
+            if dry_run {
+                let e = lib.estimate_transfer(&key, range, &fit)?;
+                print(json, &e, |e| {
+                    println!(
+                        "would carry ≈{}k tokens (whole session ≈{}k): {} messages, {} tool calls, {} images",
+                        e.tokens / 1000,
+                        e.source_tokens / 1000,
+                        e.messages,
+                        e.tool_calls,
+                        e.images
+                    );
+                });
+                return Ok(());
+            }
+            let result = lib.transfer(&TransferRequest { key, target: to, mode, range, full_history: false, fit: Some(fit) })?;
             print(json, &result, |r| {
                 println!("→ {} session {} ({} messages)", r.target, r.id, r.messages_carried);
                 println!("  {}", r.location);

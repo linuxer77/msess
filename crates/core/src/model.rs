@@ -289,11 +289,83 @@ pub struct TransferRequest {
     pub mode: TransferMode,
     /// Half-open message range `[start, end)` to carry; whole session if absent.
     pub range: Option<(usize, usize)>,
-    /// Carry everything verbatim. By default a copy is fitted for continuing:
-    /// it starts at the source's last compaction summary (what the agent was
-    /// actually working from), and old tool output and images are shortened.
+    /// Carry everything verbatim (same as `fit: FitOptions::full()`).
     #[serde(default)]
     pub full_history: bool,
+    /// How much history to carry; the Balanced preset when absent.
+    #[serde(default)]
+    pub fit: Option<FitOptions>,
+}
+
+/// How a copy is fitted for continuing. The target re-reads all of it on the
+/// first request, uncached, so this decides what that request costs.
+/// Missing fields take the Balanced preset's values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FitOptions {
+    /// Start at the source's last compaction summary (Claude Code keeps the
+    /// history it already compacted in the file).
+    pub from_compaction: bool,
+    /// Carry tool calls as one-line notes (`[Bash: cargo build] → error …`)
+    /// instead of real calls with their output.
+    pub tool_notes: bool,
+    /// Tool results, counted from the end, kept in full (up to
+    /// `recent_chars`). `None`: all of them.
+    pub recent_results: Option<usize>,
+    /// Cap on each recent result, in characters. `None`: no cap.
+    pub recent_chars: Option<usize>,
+    /// Characters kept of each older result. `None`: all.
+    pub older_chars: Option<usize>,
+    /// Images, counted from the end, that are kept. `None`: all.
+    pub images: Option<usize>,
+}
+
+impl Default for FitOptions {
+    /// Balanced: recent work in full, older output shortened.
+    fn default() -> Self {
+        Self {
+            from_compaction: true,
+            tool_notes: false,
+            recent_results: Some(12),
+            recent_chars: Some(24_000),
+            older_chars: Some(600),
+            images: Some(2),
+        }
+    }
+}
+
+impl FitOptions {
+    /// Conversation plus one-line notes of what the tools did; no images.
+    #[must_use]
+    pub fn lean() -> Self {
+        Self { tool_notes: true, recent_results: Some(0), images: Some(0), ..Self::default() }
+    }
+
+    /// Everything, verbatim.
+    #[must_use]
+    pub fn full() -> Self {
+        Self {
+            from_compaction: false,
+            tool_notes: false,
+            recent_results: None,
+            recent_chars: None,
+            older_chars: None,
+            images: None,
+        }
+    }
+}
+
+/// What a copy would carry, before it is written.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferEstimate {
+    /// Approximate tokens the target reads on its first request.
+    pub tokens: u64,
+    /// The same estimate for the whole session, carried verbatim.
+    pub source_tokens: u64,
+    pub messages: usize,
+    pub tool_calls: usize,
+    pub images: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use msess_core::{
-    AgentInfo, AnnotationPatch, ContentHit, DeleteRequest, DeleteResult, Error, Library, MessageItem, Page,
+    AgentInfo, AnnotationPatch, FitOptions, TransferEstimate, ContentHit, DeleteRequest, DeleteResult, Error, Library, MessageItem, Page,
     ProjectInfo, SessionDetail, SessionQuery, SessionSummary, TagInfo, TransferRequest, TransferResult, launch,
     storage,
 };
@@ -348,6 +348,17 @@ async fn transfer(state: State<'_, AppState>, request: TransferRequest) -> CmdRe
     write(&state, move |l| l.transfer(&request)).await
 }
 
+/// What a move would carry with `fit` (tokens, calls, images), before writing.
+#[tauri::command]
+async fn estimate_transfer(
+    state: State<'_, AppState>,
+    key: String,
+    range: Option<(usize, usize)>,
+    fit: FitOptions,
+) -> CmdResult<TransferEstimate> {
+    read(&state, move |l| l.estimate_transfer(&key, range, &fit)).await
+}
+
 #[tauri::command]
 async fn open_session(state: State<'_, AppState>, key: String) -> CmdResult<String> {
     let terminal = preferred_terminal(&state);
@@ -445,6 +456,7 @@ pub fn run() {
             tags,
             delete_sessions,
             transfer,
+            estimate_transfer,
             open_session,
             open_agent_session,
             get_settings,

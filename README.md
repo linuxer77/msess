@@ -103,15 +103,23 @@ resume list. The copy gets a fresh id. "Move" also removes the original
 the target can represent them; each agent supplies its own system prompt and
 tools, and your project files stay where they are.
 
-By default a moved session is fitted for continuing, because the target
-re-reads all of it on the first request with nothing cached. It starts from
-the source agent's last compaction summary (Claude Code keeps the history it
-already compacted in the file), old tool output is shortened (the last 12
-results stay), and only the last two images are kept. The model's private
-reasoning never moves between agents: providers sign or encrypt it, and the
-target would reject it. Tick "Carry the full history" (CLI: `--full-history`)
-to copy everything verbatim. A long session moved that way can use a large
-share of the target's quota.
+A moved session is re-read in full by the target on its first request, with
+nothing cached, so the move dialog lets you choose how much history to carry,
+with a live token estimate:
+
+- **Lean:** the conversation plus a one-line note per tool action
+  (`[Bash: cargo build] → error E0433 …`); no tool output or images.
+- **Balanced** (default): starts from the source agent's last compaction
+  summary (Claude Code keeps already-compacted history in the file); the last
+  12 tool results in full, older output cut to 600 characters, the last 2
+  images.
+- **Full:** everything verbatim.
+- **Customize:** set each of those numbers yourself.
+
+On a long real session these came to about 19k, 67k and 665k tokens. The
+model's private reasoning never moves between agents: providers sign or
+encrypt it, and the target would reject it. CLI: `msess move <key> --to codex
+--preset lean|balanced|full [--results N] [--images N] [--dry-run]`.
 
 ## Memory
 

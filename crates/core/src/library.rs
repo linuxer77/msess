@@ -16,7 +16,7 @@ use crate::search_cache::{self, SearchCache};
 use crate::model::{
     AgentInfo, AnnotationPatch, BlockView, ContentHit, DeleteRequest, DeleteResult, HitLine, MessageItem, Page,
     ProjectInfo, SessionDetail, SessionQuery, SessionSummary, Skipped, SortKey, TagInfo, TokenTotals,
-    TransferMode, TransferRequest, TransferResult,
+    FitOptions, TransferEstimate, TransferMode, TransferRequest, TransferResult,
 };
 use crate::notes::Notes;
 use crate::storage;
@@ -866,6 +866,53 @@ impl Library {
 
     // ── transfer ────────────────────────────────────────────────────────
 
+    /// The session (or a range of it) as a copy would carry it.
+    fn fitted(&self, key: &str, i: usize, range: Option<(usize, usize)>, options: &FitOptions) -> Result<Transcript<Common>> {
+        let compaction = match (range, options.from_compaction, self.sessions[i].harness) {
+            (None, true, HarnessId::ClaudeCode) => self.sessions[i].file().and_then(fit::claude_compaction),
+            _ => None,
+        };
+        let t = self.transcript(key)?;
+        let mut common = match range {
+            Some((start, end)) => t
+                .crop(&Span(start..end))
+                .map_err(|e| Error::Range(format!("{e:?}")))?,
+            None => (*t).clone(),
+        };
+        drop(t);
+        if let Some(c) = compaction {
+            fit::start_at(&mut common, c);
+        }
+        fit::apply(&mut common, options);
+        Ok(common)
+    }
+
+    /// What moving a session to another agent with `options` would carry.
+    ///
+    /// # Errors
+    /// Unknown key or a range that splits a tool call from its result.
+    pub fn estimate_transfer(
+        &self,
+        key: &str,
+        range: Option<(usize, usize)>,
+        options: &FitOptions,
+    ) -> Result<TransferEstimate> {
+        let i = self.index(key)?;
+        let source = fit::measure(&self.transcript(key)?.body);
+        let mut common = self.fitted(key, i, range, options)?;
+        // Estimated as a move to another agent: reasoning doesn't carry.
+        let harness = self.sessions[i].harness;
+        prepare_copy(&mut common, true, harness);
+        let carried = fit::measure(&common.body);
+        Ok(TransferEstimate {
+            tokens: carried.tokens,
+            source_tokens: source.tokens,
+            messages: common.body.len(),
+            tool_calls: carried.tool_calls,
+            images: carried.images,
+        })
+    }
+
     /// Write a session (or a message range of it) into another agent as a
     /// new native session it can resume. `Move` removes the original after
     /// the write succeeds.
@@ -888,25 +935,9 @@ impl Library {
         }
         let target = to.harness;
 
-        let compaction = match (req.range, req.full_history, self.sessions[i].harness) {
-            (None, false, HarnessId::ClaudeCode) => self.sessions[i].file().and_then(fit::claude_compaction),
-            _ => None,
-        };
-        let t = self.transcript(&req.key)?;
-        let mut common = match req.range {
-            Some((start, end)) => t
-                .crop(&Span(start..end))
-                .map_err(|e| Error::Range(format!("{e:?}")))?,
-            None => (*t).clone(),
-        };
-        drop(t);
-        if let Some(c) = compaction {
-            fit::start_at(&mut common, c);
-        }
-        if !req.full_history {
-            fit::shorten(&mut common);
-        }
-        prepare_copy(&mut common, self.sessions[i].harness, target);
+        let options = if req.full_history { FitOptions::full() } else { req.fit.clone().unwrap_or_default() };
+        let mut common = self.fitted(&req.key, i, req.range, &options)?;
+        prepare_copy(&mut common, self.sessions[i].harness != target, target);
         let carried = common.body.len();
         let cwd = common.meta.cwd.clone();
 
@@ -954,8 +985,8 @@ impl Library {
 /// can't verify (Codex's compaction fails with `unsupported_persisted_item_context`;
 /// Claude rejects unsigned thinking blocks). Across agents it is dropped,
 /// along with turns left empty.
-fn prepare_copy(common: &mut Transcript<Common>, source: HarnessId, target: HarnessId) {
-    if source != target {
+fn prepare_copy(common: &mut Transcript<Common>, cross_agent: bool, target: HarnessId) {
+    if cross_agent {
         for message in &mut common.body {
             // The source's token counts: a target reads them as its own
             // context use and may compact at once.

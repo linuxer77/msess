@@ -8,6 +8,8 @@ import type {
   AgentInfo,
   AnnotationPatch,
   ContentHit,
+  FitOptions,
+  TransferEstimate,
   DeleteRequest,
   DeleteResult,
   TagInfo,
@@ -61,6 +63,9 @@ export const api = {
   blockFull: (key: string, message: number, block: number) =>
     call<string>("block_full", { key, message, block }),
 
+  /** What moving `key` (optionally a message range) with `fit` would carry. Parses the session (~0.1–1 s for long ones, cached after): debounce. */
+  estimateTransfer: (key: string, range: [number, number] | null, fit: FitOptions) =>
+    call<TransferEstimate>("estimate_transfer", { key, range, fit }),
   /** Pin, tag, note, or rename a session (msess's own data). Returns the updated row. */
   annotate: (key: string, patch: AnnotationPatch) => call<SessionSummary>("annotate", { key, patch }),
   /** Tags in use, most used first. */
