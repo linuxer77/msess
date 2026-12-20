@@ -10,6 +10,7 @@
 
 pub mod agents;
 pub mod error;
+mod fit;
 pub mod index;
 pub mod search_cache;
 pub mod launch;

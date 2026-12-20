@@ -22,6 +22,7 @@ use crate::notes::Notes;
 use crate::storage;
 use crate::titles::{self, TitleCache};
 use crate::view;
+use crate::fit;
 
 /// Parsed transcripts kept in memory at once. Everything else is metadata.
 pub const TRANSCRIPT_CACHE: usize = 3;
@@ -887,6 +888,10 @@ impl Library {
         }
         let target = to.harness;
 
+        let compaction = match (req.range, req.full_history, self.sessions[i].harness) {
+            (None, false, HarnessId::ClaudeCode) => self.sessions[i].file().and_then(fit::claude_compaction),
+            _ => None,
+        };
         let t = self.transcript(&req.key)?;
         let mut common = match req.range {
             Some((start, end)) => t
@@ -895,6 +900,12 @@ impl Library {
             None => (*t).clone(),
         };
         drop(t);
+        if let Some(c) = compaction {
+            fit::start_at(&mut common, c);
+        }
+        if !req.full_history {
+            fit::shorten(&mut common);
+        }
         prepare_copy(&mut common, self.sessions[i].harness, target);
         let carried = common.body.len();
         let cwd = common.meta.cwd.clone();
@@ -946,6 +957,9 @@ impl Library {
 fn prepare_copy(common: &mut Transcript<Common>, source: HarnessId, target: HarnessId) {
     if source != target {
         for message in &mut common.body {
+            // The source's token counts: a target reads them as its own
+            // context use and may compact at once.
+            message.usage = None;
             message.content.retain(|b| !matches!(b, Block::Thinking { .. }));
         }
         common.body.retain(|m| !m.content.is_empty());

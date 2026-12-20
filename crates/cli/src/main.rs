@@ -108,6 +108,11 @@ enum Cmd {
         /// Only messages START..END.
         #[arg(long, value_parser = parse_range)]
         range: Option<(usize, usize)>,
+        /// Carry everything verbatim, including history the source agent had
+        /// already compacted and old tool output in full (uses far more of the
+        /// target's quota).
+        #[arg(long)]
+        full_history: bool,
         /// Open the new session in a terminal afterwards.
         #[arg(long)]
         open: bool,
@@ -239,9 +244,9 @@ fn run(cli: Cli) -> msess_core::Result<()> {
                 }
             }
         }),
-        Cmd::Move { key, to, remove_source, range, open } => {
+        Cmd::Move { key, to, remove_source, range, full_history, open } => {
             let mode = if remove_source { TransferMode::Move } else { TransferMode::Copy };
-            let result = lib.transfer(&TransferRequest { key, target: to, mode, range })?;
+            let result = lib.transfer(&TransferRequest { key, target: to, mode, range, full_history })?;
             print(json, &result, |r| {
                 println!("→ {} session {} ({} messages)", r.target, r.id, r.messages_carried);
                 println!("  {}", r.location);

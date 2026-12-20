@@ -103,6 +103,16 @@ resume list. The copy gets a fresh id. "Move" also removes the original
 the target can represent them; each agent supplies its own system prompt and
 tools, and your project files stay where they are.
 
+By default a moved session is fitted for continuing, because the target
+re-reads all of it on the first request with nothing cached. It starts from
+the source agent's last compaction summary (Claude Code keeps the history it
+already compacted in the file), old tool output is shortened (the last 12
+results stay), and only the last two images are kept. The model's private
+reasoning never moves between agents: providers sign or encrypt it, and the
+target would reject it. Tick "Carry the full history" (CLI: `--full-history`)
+to copy everything verbatim. A long session moved that way can use a large
+share of the target's quota.
+
 ## Memory
 
 The UI never holds a transcript: listing reads metadata only, sessions are

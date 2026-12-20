@@ -195,6 +195,12 @@ export interface TransferRequest {
   mode: TransferMode;
   /** Half-open [start, end) message range; whole session when omitted. */
   range?: [number, number] | null;
+  /**
+   * Carry everything verbatim. Default (false): fitted for continuing —
+   * starts at the source's last compaction summary, shortens old tool output
+   * and drops old images, so the target isn't billed for the whole raw file.
+   */
+  fullHistory?: boolean;
 }
 
 export interface TransferResult {

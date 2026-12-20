@@ -289,6 +289,11 @@ pub struct TransferRequest {
     pub mode: TransferMode,
     /// Half-open message range `[start, end)` to carry; whole session if absent.
     pub range: Option<(usize, usize)>,
+    /// Carry everything verbatim. By default a copy is fitted for continuing:
+    /// it starts at the source's last compaction summary (what the agent was
+    /// actually working from), and old tool output and images are shortened.
+    #[serde(default)]
+    pub full_history: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
