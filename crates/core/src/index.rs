@@ -1,7 +1,7 @@
 //! The saved session list: what the last scan found, so the next launch shows
 //! it at once and only re-reads sessions whose files changed since.
 //!
-//! Each entry keeps a change cursor (txcript's `file_cursor`: mtime and size,
+//! Each entry keeps a change cursor (`local::file_cursor`: mtime and size,
 //! plus a SQLite `-wal` beside the file). A refresh lists every store's files
 //! without reading them, compares cursors, and parses only what's new or
 //! changed. Database-backed stores (OpenCode) answer their listing in one
@@ -17,7 +17,7 @@ use crate::agents::Source;
 use crate::storage;
 use crate::titles;
 
-/// Bump when msess or the vendored txcript changes how a session's metadata
+/// Bump when msess or the vendored session library changes how a session's metadata
 /// is read, so an old index can't serve stale or differently-shaped data.
 const SCHEMA: u32 = 4;
 

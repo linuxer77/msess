@@ -358,7 +358,7 @@ async fn open_session(state: State<'_, AppState>, key: String) -> CmdResult<Stri
     .await
 }
 
-/// Open a session by agent + id. The argv comes from txcript's resume table,
+/// Open a session by agent + id. The argv comes from the resume table,
 /// never from the frontend.
 #[tauri::command]
 async fn open_agent_session(

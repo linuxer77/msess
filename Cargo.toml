@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/cli", "app/src-tauri"]
-# vendor/txcript is its own workspace; we consume it as a path dependency.
+# The vendored session library is its own workspace; used as a path dependency.
 exclude = ["vendor"]
 
 [workspace.package]

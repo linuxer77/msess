@@ -1,7 +1,7 @@
 //! Titles for sessions their agent never named.
 //!
 //! Three sources, cheapest first:
-//! 1. the agent's own title (txcript `Meta::title`), cleaned of injected
+//! 1. the agent's own title (`Meta::title`), cleaned of injected
 //!    context blocks like `<userPreferences>…</userPreferences>`;
 //! 2. Codex's `session_index.jsonl` (`thread_name` per session id);
 //! 3. the session's first real prompt — needs a parse, so it's derived in the

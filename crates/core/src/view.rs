@@ -1,4 +1,4 @@
-//! Turning txcript's canonical blocks into small, display-ready views.
+//! Turning the library's canonical blocks into small, display-ready views.
 
 use txcript::common::{Block, Tool, ToolOutput};
 

@@ -16,7 +16,7 @@ pub struct AgentSpec {
     pub primary: bool,
 }
 
-/// Local agents only, primary ones first. txcript's live-account sources
+/// Local agents only, primary ones first. The library's live-account sources
 /// (Claude Chat, ChatGPT, Cloud Cowork) are deliberately absent.
 pub const AGENTS: &[AgentSpec] = &[
     AgentSpec { id: HarnessId::ClaudeCode, name: "Claude Code", binary: Some("claude"), writable: true, primary: true },
@@ -158,7 +158,7 @@ fn canonical(p: &std::path::Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// The config dir txcript's default Claude store reads.
+/// The config dir the default Claude store reads.
 fn default_claude_dir() -> Option<PathBuf> {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())

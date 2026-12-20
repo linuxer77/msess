@@ -935,7 +935,7 @@ impl Library {
 }
 
 /// Give a to-be-written copy its own identity and a usable cwd, as
-/// `txcript continue` does: stores key files by id and shard by date and
+/// the library's own continue command does: stores key files by id and shard by date and
 /// cwd, so writing under the source's identity could land on the source.
 fn prepare_copy(common: &mut Transcript<Common>, target: HarnessId) {
     common.meta.id = match target {

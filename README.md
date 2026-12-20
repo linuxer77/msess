@@ -6,17 +6,33 @@ Browse every AI coding-agent session on your machine and move one into
 another agent, so you can continue there. Your Claude Code session hit its
 usage limit? Drag it onto Codex and keep going with the full history.
 
-Works with Claude Code, Codex, OpenCode, and the Antigravity CLI, plus
-Cursor, Grok CLI, pi and others that [txcript](https://github.com/skillsynchq/txcript)
-supports. Everything stays local.
+Everything stays on your machine.
+
+## Supported agents
+
+| Agent | Browse and search | Move sessions into it |
+|---|---|---|
+| Claude Code (any number of accounts) | yes | yes |
+| Codex | yes | yes |
+| OpenCode | yes | yes |
+| Antigravity CLI | yes | yes |
+| Cursor CLI | yes | yes |
+| Cursor (desktop) | yes | yes |
+| Grok CLI | yes | yes |
+| pi | yes | yes |
+| Campfire | yes | yes |
+| fx | yes | yes |
+| Cowork | yes | yes |
+| Hermes | yes | no |
+| Amp | yes | no |
 
 ## Layout
 
 ```
-crates/core   session library, transfers, terminal launching (on txcript)
+crates/core   session library, transfers, terminal launching
 crates/cli    `msess` command line, `--json` for scripts and the extension
 app/          desktop app: Svelte 5 UI, app/src-tauri Tauri v2 shell
-vendor/       txcript, with small local patches (see NOTICE)
+vendor/       session-format library, with small local patches (see NOTICE)
 ```
 
 ## Build
@@ -78,7 +94,7 @@ open. OpenCode sessions go through OpenCode itself: trashing archives them
 
 ## How moving works
 
-The session is parsed into txcript's common model and written as a new
+The session is parsed into one shared format and written as a new
 native session in the target agent's own store (`~/.claude/projects`,
 `~/.codex/sessions`, OpenCode via `opencode session import`, the
 Antigravity CLI's conversation database), so it appears in that agent's

@@ -1,6 +1,6 @@
 //! msess core: every piece of logic the GUI, CLI, and editor extension share.
 //!
-//! Built on [`txcript`], which owns the per-agent session formats. This crate
+//! The per-agent session formats live in the vendored library (see NOTICE). This crate
 //! adds what an app needs on top: a session library with stable keys, paged
 //! and truncated views (so the UI never holds a whole transcript), transfers
 //! between agents, and launching an agent in a terminal.

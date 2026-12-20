@@ -1,7 +1,7 @@
 //! Searchable text of every session, kept on disk so a content search reads
 //! small compressed files instead of re-parsing every transcript.
 //!
-//! One zstd-compressed file per session holds txcript's `Extracted` form,
+//! One zstd-compressed file per session holds the `Extracted` search form,
 //! trimmed to the lines a search looks at (no tool output: most of a
 //! session's bytes, and excluded from search by default). `manifest.json`
 //! maps each session key to the change cursor its file was built from; a

@@ -3,7 +3,7 @@
 //!
 //! What a session owns, beyond its file:
 //! - Claude Code: a sibling `<session-id>/` folder (subagent transcripts,
-//!   saved tool results). txcript's own delete leaves it behind.
+//!   saved tool results). The library's own delete leaves it behind.
 //! - Antigravity: the database's `-wal`/`-shm` side files and its
 //!   `brain/<id>/` folder.
 //! - OpenCode: rows in one shared database. Its size is the session's message
