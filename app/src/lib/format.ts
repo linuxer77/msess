@@ -17,3 +17,11 @@ export function compact(n: number) {
 export function command(args: string[]) {
   return args.map(s => /^[\w@%+=:,./-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'").join(' ');
 }
+
+export function bytes(value: number | null) {
+  if (value === null) return 'Pending';
+  if (value < 1024) return value + ' B';
+  const unit = Math.min(4, Math.floor(Math.log(value) / Math.log(1024)));
+  const amount = value / 1024 ** unit;
+  return Number(amount.toFixed(amount < 10 ? 1 : 0)) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][unit];
+}

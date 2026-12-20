@@ -24,6 +24,14 @@ pub fn clean(raw: &str) -> Option<String> {
     // Drop whole `<tag …>…</tag>` blocks at the start (agents prepend
     // instructions, environment context, command wrappers).
     loop {
+        // A stray closing tag (`</image>` after a pasted image) carries nothing.
+        if let Some(rest) = s.strip_prefix("</")
+            && let Some(end) = rest.find('>')
+            && rest[..end].chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            s = rest[end + 1..].trim_start();
+            continue;
+        }
         let Some(rest) = s.strip_prefix('<') else { break };
         let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
         if name.is_empty() {
@@ -87,7 +95,27 @@ pub struct TitleCache {
     entries: HashMap<String, (String, String)>,
 }
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
+
+/// Where msess keeps the user's own data (annotations): unlike the cache,
+/// never safe to delete. `$XDG_DATA_HOME/msess` (`~/.local/share/msess`),
+/// `~/Library/Application Support/msess`, or `%APPDATA%\msess`.
+#[must_use]
+pub fn data_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("msess"));
+    }
+    let home = std::env::home_dir()?;
+    if cfg!(target_os = "macos") {
+        return Some(home.join("Library/Application Support/msess"));
+    }
+    Some(
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| home.join(".local/share"), PathBuf::from)
+            .join("msess"),
+    )
+}
 
 /// Per-user cache directory for msess (`$XDG_CACHE_HOME/msess`,
 /// `~/Library/Caches/msess`, `%LOCALAPPDATA%\msess`).

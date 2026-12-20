@@ -1765,6 +1765,30 @@ impl AntigravityStore {
         self.root.join("conversations")
     }
 
+    /// Every conversation database, unread. A missing root has none.
+    pub(crate) fn list_files(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.conversations_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
+            .collect()
+    }
+
+    /// [`Store::discover`]'s metadata for one database. Pre-`.db` `.pb`
+    /// files and foreign SQLite files don't parse.
+    #[cfg(feature = "opencode")]
+    pub(crate) fn discover_file(&self, path: &Path) -> Option<Discovered<PathBuf>> {
+        let body = read_db(path, &self.root).ok()?;
+        let mut meta = meta_from_db(&body);
+        backfill_meta(&mut meta, path);
+        Some(Discovered {
+            meta,
+            reference: path.to_path_buf(),
+        })
+    }
+
     #[cfg(feature = "opencode")]
     fn brain_dir(&self, id: &str) -> PathBuf {
         self.root.join("brain").join(id)
@@ -1777,23 +1801,10 @@ impl Store for AntigravityStore {
     type Ref = PathBuf;
 
     fn discover(&self) -> Result<Vec<Discovered<PathBuf>>> {
-        // A missing root has no sessions; unreadable entries are skipped.
-        Ok(fs::read_dir(self.conversations_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
-            .filter_map(|path| {
-                // Pre-`.db` `.pb` files and foreign SQLite files don't parse.
-                let body = read_db(&path, &self.root).ok()?;
-                let mut meta = meta_from_db(&body);
-                backfill_meta(&mut meta, &path);
-                Some(Discovered {
-                    meta,
-                    reference: path,
-                })
-            })
+        Ok(self
+            .list_files()
+            .iter()
+            .filter_map(|path| self.discover_file(path))
             .collect())
     }
 

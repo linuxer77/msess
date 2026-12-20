@@ -20,6 +20,8 @@ export interface AgentInfo {
   sessionCount: number;
   /** One of the four headline agents (always shown). */
   primary: boolean;
+  /** Bytes on disk used by this agent's sessions (measured ones). */
+  bytes: number;
 }
 
 export interface ProjectInfo {
@@ -28,6 +30,8 @@ export interface ProjectInfo {
   sessionCount: number;
   agents: AgentId[];
   lastActive: string | null;
+  /** Bytes on disk used by this project's sessions. */
+  bytes: number;
 }
 
 export interface SessionSummary {
@@ -49,14 +53,76 @@ export interface SessionSummary {
   updatedAt: string | null;
   location: string;
   parentId: string | null;
+  /**
+   * Bytes on disk: the session file plus what belongs to it (Claude Code's
+   * subagent folder, Antigravity's brain folder). OpenCode: its rows in the
+   * shared database. null until measured (OpenCode is measured in the
+   * background after launch; a `library://changed` event follows).
+   */
+  size: number | null;
+  /** The agent's own title when the user renamed it in msess (`title` is then the user's). */
+  originalTitle: string | null;
+  // The user's own annotations, stored only by msess, never in agent files.
+  pinned: boolean;
+  /** Lowercase, no spaces, no leading '#'. */
+  tags: string[];
+  note: string | null;
+}
+
+/** Every tag in use, with how many sessions carry it (most used first). */
+export interface TagInfo {
+  name: string;
+  count: number;
+}
+
+/**
+ * A change to a session's annotations. Omit a field to leave it; send null
+ * for `note`/`title` to clear (title null = back to the agent's title).
+ * `tags` replaces the whole list ([] clears).
+ */
+export interface AnnotationPatch {
+  pinned?: boolean;
+  tags?: string[];
+  note?: string | null;
+  title?: string | null;
+}
+
+/**
+ * List order. "recent" = last activity newest first (pinned sessions lead);
+ * "oldest" = last activity oldest first; "started" = start time newest first;
+ * "size" = largest first; "title" = A–Z.
+ */
+export type SortKey = "recent" | "oldest" | "started" | "size" | "title";
+
+export interface DeleteRequest {
+  keys: string[];
+  /** Remove for good instead of the system trash. */
+  permanent?: boolean;
+  /** Also delete sessions written to in the last 2 minutes (may still be open). */
+  force?: boolean;
+}
+
+export interface DeleteResult {
+  /** Keys removed. OpenCode sessions without `permanent` are archived (OpenCode's own reversible removal; frees nothing). */
+  deleted: string[];
+  /** Bytes freed. */
+  freed: number;
+  /** Left alone, with a human-readable reason (e.g. recently active). */
+  skipped: { key: string; reason: string }[];
 }
 
 export interface SessionQuery {
   agent?: AgentId | null;
   /** Exact cwd. */
   project?: string | null;
-  /** Matches title, project, id, branch, model. */
+  /** Matches title, project, id, branch, model, tags, note. */
   text?: string | null;
+  /** Only sessions carrying this tag. */
+  tag?: string | null;
+  /** Only pinned sessions. */
+  pinned?: boolean;
+  /** Default "recent". */
+  sort?: SortKey;
   offset?: number;
   /** 0 or omitted = 100. Max 500. */
   limit?: number;

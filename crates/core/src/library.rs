@@ -6,15 +6,20 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use txcript::common::{Block, Role};
 use txcript::local::{self, Session};
-use txcript::search::{DocKey, Extracted, Query, Scan};
+use txcript::search::{DocKey, Extracted, Origin, Query, Scan};
 use txcript::{Common, HarnessId, Span, Transcript};
 
 use crate::agents::{self, Source};
 use crate::error::{Error, Result};
+use crate::index::{self, Found, Known};
+use crate::search_cache::{self, SearchCache};
 use crate::model::{
-    AgentInfo, BlockView, ContentHit, HitLine, MessageItem, Page, ProjectInfo, SessionDetail,
-    SessionQuery, SessionSummary, TokenTotals, TransferMode, TransferRequest, TransferResult,
+    AgentInfo, AnnotationPatch, BlockView, ContentHit, DeleteRequest, DeleteResult, HitLine, MessageItem, Page,
+    ProjectInfo, SessionDetail, SessionQuery, SessionSummary, Skipped, SortKey, TagInfo, TokenTotals,
+    TransferMode, TransferRequest, TransferResult,
 };
+use crate::notes::Notes;
+use crate::storage;
 use crate::titles::{self, TitleCache};
 use crate::view;
 
@@ -30,11 +35,19 @@ pub struct Library {
     sessions: Vec<Session>,
     /// `origin[i]` indexes `sources` for `sessions[i]`.
     origin: Vec<usize>,
+    /// `cursors[i]`: change cursor of `sessions[i]` (empty when unknown).
+    cursors: Vec<String>,
+    /// `sizes[i]`: bytes on disk of `sessions[i]`, once measured.
+    sizes: Vec<Option<u64>>,
+    /// The user's pins, tags, notes, and titles (msess's own data).
+    notes: Notes,
     keys: HashMap<String, usize>,
     cache: Mutex<VecDeque<(String, Arc<Transcript<Common>>)>>,
     scanned_at: DateTime<Utc>,
     /// Titles derived from first prompts, for sessions their agent never named.
     derived: HashMap<String, String>,
+    /// On-disk searchable text, one document per session.
+    search: Mutex<SearchCache>,
 }
 
 impl Default for Library {
@@ -58,34 +71,46 @@ fn project_name(cwd: &str) -> String {
 }
 
 impl Library {
-    /// Discover every local session. Metadata only; cheap enough to rerun.
+    /// Discover every local session, reading every store in full. Metadata
+    /// only. The app prefers [`Library::load_cached`] then [`Library::refresh`].
     #[must_use]
     pub fn scan() -> Self {
         let sources = agents::sources();
-        // Default stores (one per agent) come from txcript's discovery; extra
-        // Claude Code accounts are listed from their own projects roots.
-        let mut found: Vec<(Session, usize)> = local::discover()
-            .into_iter()
-            .filter_map(|s| {
-                let src = sources.iter().position(|x| x.harness == s.harness && x.config_dir.is_none())?;
-                Some((s, src))
-            })
-            .collect();
-        for (i, src) in sources.iter().enumerate() {
-            if let Some(root) = src.projects_root() {
-                found.extend(local::discover_claude_code_at(&root).into_iter().map(|s| (s, i)));
-            }
+        let found = index::discover(&sources, &Known::default());
+        Self::build(sources, found)
+    }
+
+    /// The session list saved by the last scan, without touching any agent's
+    /// store: instant, possibly stale. `None` when there's no usable index.
+    #[must_use]
+    pub fn load_cached() -> Option<Self> {
+        let sources = agents::sources();
+        let found = index::load(&sources)?;
+        Some(Self::build(sources, found))
+    }
+
+    /// For the CLI: the saved list brought up to date (or a full scan when
+    /// there is none), then saved again.
+    #[must_use]
+    pub fn open() -> Self {
+        let mut lib = Self::load_cached().unwrap_or_else(|| Self::build(agents::sources(), Vec::new()));
+        lib.refresh();
+        let _ = lib.save_index();
+        lib
+    }
+
+    fn build(sources: Vec<Source>, mut found: Vec<Found>) -> Self {
+        found.sort_by_key(|f| std::cmp::Reverse(last_active(&f.session)));
+        let mut sessions = Vec::with_capacity(found.len());
+        let mut origin = Vec::with_capacity(found.len());
+        let mut cursors = Vec::with_capacity(found.len());
+        let mut sizes = Vec::with_capacity(found.len());
+        for f in found {
+            sessions.push(f.session);
+            origin.push(f.source);
+            cursors.push(f.cursor);
+            sizes.push(f.size);
         }
-        let needs_codex = found.iter().any(|(s, _)| s.harness == HarnessId::Codex && s.meta.title.is_none());
-        let codex_names = if needs_codex { titles::codex_thread_names() } else { HashMap::new() };
-        for (s, _) in &mut found {
-            s.meta.title = s.meta.title.as_deref().and_then(titles::clean);
-            if s.meta.title.is_none() && s.harness == HarnessId::Codex {
-                s.meta.title = codex_names.get(&s.meta.id).cloned();
-            }
-        }
-        found.sort_by_key(|(s, _)| std::cmp::Reverse(last_active(s)));
-        let (sessions, origin): (Vec<Session>, Vec<usize>) = found.into_iter().unzip();
         let mut keys = HashMap::with_capacity(sessions.len());
         for (i, s) in sessions.iter().enumerate() {
             let mut key = key_of(s);
@@ -98,21 +123,77 @@ impl Library {
             sources,
             sessions,
             origin,
+            cursors,
+            sizes,
+            notes: Notes::load(),
             keys,
             cache: Mutex::new(VecDeque::new()),
             scanned_at: Utc::now(),
             derived: HashMap::new(),
+            search: Mutex::new(SearchCache::open()),
         }
     }
 
-    /// Re-discover, keeping cached transcripts whose sessions still exist.
-    pub fn rescan(&mut self) {
-        let old = std::mem::take(&mut *self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    /// What this library knows, for an incremental [`index::discover`] run
+    /// without holding the library.
+    #[must_use]
+    pub fn known(&self) -> Known {
+        let mut known = Known::default();
+        for (i, s) in self.sessions.iter().enumerate() {
+            known.insert(&self.source_of(i).id, &self.cursors[i], s, self.sizes[i]);
+        }
+        known
+    }
+
+    /// Replace the session list with a discovery pass, keeping derived titles
+    /// and cached transcripts of sessions that didn't change. Returns whether
+    /// anything did (a session appeared, vanished, or changed).
+    pub fn apply(&mut self, sources: Vec<Source>, found: Vec<Found>) -> bool {
+        let before: HashMap<String, String> =
+            self.keys.iter().map(|(k, &i)| (k.clone(), self.cursors[i].clone())).collect();
+        let old_cache = std::mem::take(&mut *self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let derived = std::mem::take(&mut self.derived);
-        *self = Self::scan();
+        let search = std::mem::replace(&mut self.search, Mutex::new(SearchCache::open()));
+        let notes = std::mem::replace(&mut self.notes, Notes::empty());
+        *self = Self::build(sources, found);
+        self.search = search;
+        self.notes = notes;
+        let now: HashMap<&str, &str> =
+            self.keys.iter().map(|(k, &i)| (k.as_str(), self.cursors[i].as_str())).collect();
+        let changed = before.len() != now.len()
+            || before.iter().any(|(k, c)| now.get(k.as_str()).is_none_or(|n| *n != c || c.is_empty()));
+        let unchanged = |k: &str| before.get(k).is_some_and(|c| !c.is_empty() && now.get(k) == Some(&c.as_str()));
         self.derived = derived.into_iter().filter(|(k, _)| self.keys.contains_key(k)).collect();
-        let kept: VecDeque<_> = old.into_iter().filter(|(k, _)| self.keys.contains_key(k)).collect();
+        let kept: VecDeque<_> = old_cache.into_iter().filter(|(k, _)| unchanged(k)).collect();
         *self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = kept;
+        changed
+    }
+
+    /// Bring the list up to date, re-reading only changed sessions.
+    pub fn refresh(&mut self) -> bool {
+        let sources = agents::sources();
+        let found = index::discover(&sources, &self.known());
+        self.apply(sources, found)
+    }
+
+    /// Re-read every session from scratch, ignoring what was known.
+    pub fn rescan(&mut self) {
+        let sources = agents::sources();
+        let found = index::discover(&sources, &Known::default());
+        self.apply(sources, found);
+    }
+
+    /// Save the session list for the next launch.
+    ///
+    /// # Errors
+    /// When the cache directory can't be written.
+    pub fn save_index(&self) -> std::io::Result<()> {
+        index::save(
+            self.sessions
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (self.source_of(i), self.cursors[i].as_str(), s, self.sizes[i])),
+        )
     }
 
     #[must_use]
@@ -164,7 +245,12 @@ impl Library {
     fn summarize(&self, i: usize, key: String) -> SessionSummary {
         let s = &self.sessions[i];
         let m = &s.meta;
-        let title = m.title.clone().or_else(|| self.derived.get(&key).cloned());
+        let agent_title = m.title.clone().or_else(|| self.derived.get(&key).cloned());
+        let note = self.notes.get(&key).cloned().unwrap_or_default();
+        let (title, original_title) = match note.title {
+            Some(t) => (Some(t), agent_title),
+            None => (agent_title, None),
+        };
         let src = self.source_of(i);
         SessionSummary {
             key,
@@ -181,6 +267,11 @@ impl Library {
             updated_at: s.updated_at,
             location: s.location().trim_matches('"').to_string(),
             parent_id: m.lineage.as_ref().map(|l| l.parent.clone()),
+            size: self.sizes[i],
+            original_title,
+            pinned: note.pinned,
+            tags: note.tags,
+            note: note.note,
         }
     }
 
@@ -189,8 +280,10 @@ impl Library {
     #[must_use]
     pub fn agents(&self) -> Vec<AgentInfo> {
         let mut counts = vec![0usize; self.sources.len()];
-        for &o in &self.origin {
+        let mut bytes = vec![0u64; self.sources.len()];
+        for (i, &o) in self.origin.iter().enumerate() {
             counts[o] += 1;
+            bytes[o] += self.sizes[i].unwrap_or(0);
         }
         self.sources
             .iter()
@@ -210,6 +303,7 @@ impl Library {
                     installed,
                     session_count: count,
                     primary,
+                    bytes: bytes[i],
                 })
             })
             .collect()
@@ -228,8 +322,10 @@ impl Library {
                 session_count: 0,
                 agents: Vec::new(),
                 last_active: None,
+                bytes: 0,
             });
             p.session_count += 1;
+            p.bytes += self.sizes[i].unwrap_or(0);
             if !p.agents.iter().any(|a| a == agent) {
                 p.agents.push(agent.to_string());
             }
@@ -250,11 +346,16 @@ impl Library {
         let hit = |opt: Option<&str>, n: &str| opt.is_some_and(|v| v.to_lowercase().contains(n));
 
         let index_to_key: HashMap<usize, &String> = self.keys.iter().map(|(k, v)| (*v, k)).collect();
-        let matching: Vec<usize> = (0..self.sessions.len())
+        let tag = q.tag.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_lowercase);
+        let note_of = |i: usize| index_to_key.get(&i).and_then(|k| self.notes.get(k));
+        let mut matching: Vec<usize> = (0..self.sessions.len())
             .filter(|&i| {
                 let s = &self.sessions[i];
                 let m = &s.meta;
-                agent.is_none_or(|a| self.source_of(i).id == a)
+                let note = note_of(i);
+                (!q.pinned || note.is_some_and(|n| n.pinned))
+                    && tag.as_deref().is_none_or(|t| note.is_some_and(|n| n.tags.iter().any(|x| x == t)))
+                    && agent.is_none_or(|a| self.source_of(i).id == a)
                     && project.is_none_or(|p| m.cwd.as_deref() == Some(p))
                     && needle.as_deref().is_none_or(|n| {
                         hit(m.title.as_deref(), n)
@@ -264,9 +365,33 @@ impl Library {
                             || hit(m.git_branch.as_deref(), n)
                             || hit(m.model.as_deref(), n)
                             || hit(Some(&self.source_of(i).name), n)
+                            || note.is_some_and(|a| {
+                                hit(a.title.as_deref(), n)
+                                    || hit(a.note.as_deref(), n)
+                                    || a.tags.iter().any(|t| t.contains(n.trim_start_matches('#')))
+                            })
                     })
             })
             .collect();
+        // `sessions` is already newest-activity first.
+        let title_of = |i: usize| {
+            note_of(i)
+                .and_then(|n| n.title.clone())
+                .or_else(|| self.sessions[i].meta.title.clone())
+                .or_else(|| index_to_key.get(&i).and_then(|k| self.derived.get(*k)).cloned())
+                .map(|t| t.to_lowercase())
+        };
+        match q.sort {
+            SortKey::Recent => {}
+            SortKey::Oldest => matching.reverse(),
+            SortKey::Started => matching.sort_by_key(|&i| std::cmp::Reverse(self.sessions[i].meta.timestamp)),
+            SortKey::Size => matching.sort_by_key(|&i| std::cmp::Reverse(self.sizes[i])),
+            SortKey::Title => matching.sort_by_cached_key(|&i| (title_of(i).is_none(), title_of(i))),
+        }
+        // Pinned sessions lead the default view (stable: order kept within).
+        if q.sort == SortKey::Recent {
+            matching.sort_by_key(|&i| !note_of(i).is_some_and(|n| n.pinned));
+        }
 
         let limit = match q.limit {
             0 => DEFAULT_PAGE,
@@ -432,42 +557,149 @@ impl Library {
         if pattern.trim().is_empty() {
             return Vec::new();
         }
-        let mut query = Query::fuzzy(pattern);
+        // Exact phrase, case-insensitive unless the pattern has capitals:
+        // fuzzy matching over whole transcripts matches nearly every session.
+        let mut query = Query::substring(pattern.trim());
         query.hits_per_doc = Some(3);
-        let mut scan = Scan::new(&query);
+        let (dir, manifest) = {
+            let c = self.search.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (c.dir(), self.keys.keys().filter_map(|k| Some((k.clone(), c.cursor(k)?.to_string()))).collect::<HashMap<_, _>>())
+        };
         let index_to_key: HashMap<usize, &String> = self.keys.iter().map(|(k, v)| (*v, k)).collect();
-        let mut found: Vec<ContentHit> = Vec::new();
-        for (i, s) in self.sessions.iter().enumerate().take(within.max(1)) {
-            let Ok(t) = s.read() else { continue };
-            let doc = Extracted::new(
-                DocKey { harness: s.harness, id: s.meta.id.clone(), source: Some(s.location()) },
-                &t,
-            );
-            drop(t);
-            let Some(hit) = scan.search(&doc) else { continue };
-            if hit.hits.is_empty() {
-                continue;
-            }
-            found.push(ContentHit {
-                key: index_to_key.get(&i).map(|k| (*k).clone()).unwrap_or_default(),
-                agent: self.source_of(i).id.clone(),
-                title: s.meta.title.clone(),
-                project: s.meta.cwd.as_deref().map(project_name),
-                score: hit.score,
-                lines: hit
-                    .hits
-                    .into_iter()
-                    .map(|h| HitLine {
-                        message: (!h.span.0.is_empty()).then_some(h.span.0.start),
-                        text: view::clip(&h.line, 300).0,
-                        highlights: h.highlights.into_iter().map(|r| (r.start, r.end)).collect(),
+        let todo: Vec<usize> = (0..self.sessions.len().min(within.max(1))).collect();
+        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get).min(8);
+        let chunk = todo.len().div_ceil(threads).max(1);
+        let (mut found, written): (Vec<ContentHit>, Vec<(String, String)>) = std::thread::scope(|scope| {
+            let handles: Vec<_> = todo
+                .chunks(chunk)
+                .map(|part| {
+                    let (query, dir, manifest, index_to_key) = (&query, &dir, &manifest, &index_to_key);
+                    scope.spawn(move || {
+                        let mut scan = Scan::new(query);
+                        let mut hits = Vec::new();
+                        let mut written = Vec::new();
+                        for &i in part {
+                            let Some(key) = index_to_key.get(&i) else { continue };
+                            let cursor = &self.cursors[i];
+                            let cached = (!cursor.is_empty() && manifest.get(*key) == Some(cursor))
+                                .then(|| dir.as_deref().and_then(|d| search_cache::read(d, key, cursor)))
+                                .flatten();
+                            let doc = match cached {
+                                Some(doc) => doc,
+                                None => {
+                                    let Some(doc) = self.extract(i) else { continue };
+                                    match dir.as_deref().filter(|_| !cursor.is_empty()) {
+                                        Some(d) => match search_cache::write(d, key, cursor, doc) {
+                                            Some(doc) => {
+                                                written.push(((*key).clone(), cursor.clone()));
+                                                doc
+                                            }
+                                            None => continue,
+                                        },
+                                        None => doc,
+                                    }
+                                }
+                            };
+                            let Some(hit) = scan.search(&doc) else { continue };
+                            if hit.hits.is_empty() {
+                                continue;
+                            }
+                            hits.push(ContentHit {
+                                key: (*key).clone(),
+                                agent: self.source_of(i).id.clone(),
+                                title: self.sessions[i].meta.title.clone().or_else(|| self.derived.get(*key).cloned()),
+                                project: self.sessions[i].meta.cwd.as_deref().map(project_name),
+                                score: hit.score,
+                                lines: hit
+                                    .hits
+                                    .into_iter()
+                                    .map(|h| HitLine {
+                                        message: (!h.span.0.is_empty()).then_some(h.span.0.start),
+                                        text: view::clip(&h.line, 300).0,
+                                        highlights: h.highlights.into_iter().map(|r| (r.start, r.end)).collect(),
+                                    })
+                                    .collect(),
+                            });
+                        }
+                        (hits, written)
                     })
-                    .collect(),
-            });
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).fold((Vec::new(), Vec::new()), |mut acc, (h, w)| {
+                acc.0.extend(h);
+                acc.1.extend(w);
+                acc
+            })
+        });
+        if !written.is_empty() {
+            let mut c = self.search.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (k, cur) in written {
+                c.note(k, cur);
+            }
+            c.save();
         }
-        found.sort_by(|a, b| b.score.cmp(&a.score));
+        // Most matching lines first, then most recently active.
+        let order: HashMap<&str, usize> = self.keys.iter().map(|(k, &i)| (k.as_str(), i)).collect();
+        found.sort_by_key(|h| (std::cmp::Reverse(h.lines.len()), order.get(h.key.as_str()).copied().unwrap_or(usize::MAX)));
         found.truncate(limit.max(1));
         found
+    }
+
+    /// One session's searchable text, parsed fresh (bypassing the transcript
+    /// cache) and trimmed to what a search reads.
+    fn extract(&self, i: usize) -> Option<Extracted> {
+        let s = &self.sessions[i];
+        let t = s.read().ok()?;
+        let mut doc = Extracted::new(
+            DocKey { harness: s.harness, id: s.meta.id.clone(), source: Some(s.location()) },
+            &t,
+        );
+        drop(t);
+        doc.retain_origins(&Origin::DEFAULT);
+        Some(doc)
+    }
+
+    /// Sessions whose searchable text isn't cached for their current cursor,
+    /// newest first: the background indexer's work list.
+    #[must_use]
+    pub fn search_todo(&self) -> Vec<String> {
+        let c = self.search.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut todo: Vec<(usize, String)> = self
+            .keys
+            .iter()
+            .filter(|&(k, &i)| !self.cursors[i].is_empty() && !c.fresh(k, &self.cursors[i]))
+            .map(|(k, &i)| (i, k.clone()))
+            .collect();
+        todo.sort_unstable();
+        todo.into_iter().map(|(_, k)| k).collect()
+    }
+
+    /// Cache one session's searchable text (the background indexer's step).
+    pub fn index_for_search(&self, key: &str) -> bool {
+        let Ok(i) = self.index(key) else { return false };
+        let cursor = self.cursors[i].clone();
+        let Some(dir) = self.search.lock().unwrap_or_else(std::sync::PoisonError::into_inner).dir() else {
+            return false;
+        };
+        let Some(doc) = self.extract(i) else { return false };
+        if search_cache::write(&dir, key, &cursor, doc).is_none() {
+            return false;
+        }
+        self.search.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note(key.to_string(), cursor);
+        true
+    }
+
+    /// Save the search manifest and drop documents of sessions that are gone.
+    pub fn finish_search_index(&self) {
+        let mut c = self.search.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        c.retain(&self.keys());
+        c.save();
+    }
+
+    /// Forget every saved list and search document; the next scan rebuilds them.
+    pub fn clear_caches(&self) {
+        index::clear();
+        self.search.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     }
 
     // ── derived titles ──────────────────────────────────────────────────
@@ -475,7 +707,7 @@ impl Library {
     /// Apply cached titles; return `(key, cursor)` for untitled sessions the
     /// cache can't answer, newest first.
     pub fn apply_title_cache(&mut self, cache: &TitleCache) -> Vec<(String, String)> {
-        let cursors = local::fingerprints(&self.sessions);
+        let cursors = &self.cursors;
         let index_to_key: HashMap<usize, String> = self.keys.iter().map(|(k, v)| (*v, k.clone())).collect();
         let mut todo = Vec::new();
         for (i, s) in self.sessions.iter().enumerate() {
@@ -529,6 +761,108 @@ impl Library {
         self.keys.keys().map(String::as_str).collect()
     }
 
+    // ── annotations ─────────────────────────────────────────────────────
+
+    /// Change a session's pins, tags, note, or title (msess's own data).
+    ///
+    /// # Errors
+    /// Unknown key, or the data directory can't be written.
+    pub fn annotate(&mut self, key: &str, patch: &AnnotationPatch) -> Result<SessionSummary> {
+        let i = self.index(key)?;
+        self.notes.apply(key, patch)?;
+        Ok(self.summarize(i, key.to_string()))
+    }
+
+    /// Every tag on a session that still exists, most used first.
+    #[must_use]
+    pub fn tags(&self) -> Vec<TagInfo> {
+        let mut out: Vec<TagInfo> = self
+            .notes
+            .tags(&|k| self.keys.contains_key(k))
+            .into_iter()
+            .map(|(name, count)| TagInfo { name, count })
+            .collect();
+        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+        out
+    }
+
+    // ── disk usage and deletion ─────────────────────────────────────────
+
+    /// Database-backed sessions (OpenCode) not yet measured: the background
+    /// pass measures them, since reading their rows takes a while.
+    #[must_use]
+    pub fn unmeasured(&self) -> Vec<(String, String)> {
+        (0..self.sessions.len())
+            .filter(|&i| self.sizes[i].is_none() && self.sessions[i].file().is_none())
+            .filter(|&i| self.sessions[i].harness == HarnessId::OpenCode)
+            .map(|i| (self.key_at(i), self.sessions[i].meta.id.clone()))
+            .collect()
+    }
+
+    /// Record sizes measured by [`storage::opencode_sizes`], keyed by session key.
+    pub fn set_sizes(&mut self, sizes: &HashMap<String, u64>) {
+        for (key, &n) in sizes {
+            if let Some(&i) = self.keys.get(key) {
+                self.sizes[i] = Some(n);
+            }
+        }
+    }
+
+    /// Remove sessions: to the system trash unless `permanent`. Sessions
+    /// written to in the last few minutes are skipped unless `force` (their
+    /// agent may still have them open). OpenCode sessions are archived
+    /// (trash) or deleted with `opencode session delete` (permanent).
+    ///
+    /// # Errors
+    /// Never for one session's failure (that's reported in `skipped`).
+    pub fn delete(&mut self, req: &DeleteRequest) -> Result<DeleteResult> {
+        const ACTIVE_WINDOW: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
+        let now = Utc::now();
+        let mut deleted = Vec::new();
+        let mut skipped = Vec::new();
+        let mut freed = 0u64;
+        let mut seen = HashSet::new();
+        for key in &req.keys {
+            if !seen.insert(key.as_str()) {
+                continue;
+            }
+            let Ok(i) = self.index(key) else {
+                skipped.push(Skipped { key: key.clone(), reason: "no longer exists".into() });
+                continue;
+            };
+            let s = &self.sessions[i];
+            if !req.force && s.updated_at.is_some_and(|t| now - t < ACTIVE_WINDOW) {
+                skipped.push(Skipped { key: key.clone(), reason: "written to in the last 2 minutes; it may still be open".into() });
+                continue;
+            }
+            let outcome = match s.file() {
+                Some(file) => {
+                    let paths = storage::owned_paths(s.harness, file);
+                    let size: u64 = paths.iter().map(|p| storage::tree_size(p)).sum();
+                    storage::remove_paths(&paths, req.permanent).map(|()| size)
+                }
+                None if s.harness == HarnessId::OpenCode && req.permanent => {
+                    storage::opencode_delete(&s.meta.id).map(|()| self.sizes[i].unwrap_or(0))
+                }
+                // OpenCode's own reversible removal; nothing is freed.
+                None => s.delete().map(|()| 0).map_err(Error::from),
+            };
+            match outcome {
+                Ok(n) => {
+                    freed += n;
+                    deleted.push(key.clone());
+                }
+                Err(e) => skipped.push(Skipped { key: key.clone(), reason: e.to_string() }),
+            }
+        }
+        if !deleted.is_empty() {
+            self.notes.forget(&deleted);
+            self.refresh();
+            let _ = self.save_index();
+        }
+        Ok(DeleteResult { deleted, freed, skipped })
+    }
+
     // ── transfer ────────────────────────────────────────────────────────
 
     /// Write a session (or a message range of it) into another agent as a
@@ -577,10 +911,15 @@ impl Library {
             source_removed = true;
         }
 
-        self.rescan();
+        // Only the written (and, for a move, removed) session changed.
+        self.refresh();
+        let _ = self.save_index();
         let key = (0..self.sessions.len())
             .find(|&j| self.source_of(j).id == to.id && self.sessions[j].meta.id == written.id)
             .map(|j| self.key_at(j));
+        if let Some(new_key) = &key {
+            self.notes.carry(&req.key, new_key, req.mode == TransferMode::Move);
+        }
 
         Ok(TransferResult {
             target: to.id.clone(),

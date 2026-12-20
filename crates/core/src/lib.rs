@@ -10,9 +10,13 @@
 
 pub mod agents;
 pub mod error;
+pub mod index;
+pub mod search_cache;
 pub mod launch;
 pub mod library;
 pub mod model;
+pub mod notes;
+pub mod storage;
 pub mod titles;
 mod view;
 

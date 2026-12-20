@@ -9,4 +9,11 @@ vendor/txcript with local modifications:
     (OpenCode 2.6+), falling back to the legacy top-level `opencode import`.
   - src/harness/claude_code.rs: read Claude Code `ai-title` records as a
     session title fallback.
+  - src/local.rs: `discover_claude_code_at` (a second Claude Code account),
+    `Snapshot`, `file_cursor`, `discover_incremental` and `discover_store`
+    (a saved session list that re-reads only changed files).
+  - src/harness/{claude_code,codex,antigravity}.rs: per-file discovery
+    helpers split out of each store's `discover`, behavior unchanged.
+  - src/search.rs: `Extracted::retain_origins`, to cache only the lines a
+    search reads.
   The full diff is in patches/txcript-local.patch.

@@ -354,6 +354,14 @@ impl Extracted {
     }
 
     /// The document this extraction belongs to.
+        /// Keep only lines whose [`Origin`] is in `origins`, for a cache that
+    /// never searches the rest (tool output is most of a session's bytes).
+    pub fn retain_origins(&mut self, origins: &[Origin]) {
+        let doc = &mut self.0;
+        doc.lines.retain(|line| origins.contains(&line.origin));
+        doc.chars = doc.lines.iter().map(|line| line.text.len()).sum();
+    }
+
     #[must_use]
     pub fn key(&self) -> &DocKey {
         &self.0.key

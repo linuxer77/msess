@@ -33,7 +33,7 @@
         lib.sheet = undefined;
       } else {
         result = await api.transfer({ key: s.key, target: target.id, mode, range: lib.selection });
-        lib.agent = ''; lib.project = ''; lib.filter = '';
+        lib.agent = ''; lib.project = ''; lib.tag = ''; lib.pinned = false; lib.filter = '';
         await lib.scan(false, true);
       }
     } catch (e) { error = errorMessage(e); }

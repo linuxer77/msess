@@ -1,5 +1,5 @@
 import type {
-  AgentInfo, BlockView, ContentHit, MessageItem, ProjectInfo, SessionQuery,
+  AgentInfo, AnnotationPatch, BlockView, ContentHit, DeleteRequest, DeleteResult, MessageItem, ProjectInfo, SessionQuery,
   SessionSummary, Settings, TransferRequest, TransferResult
 } from './types';
 
@@ -14,7 +14,7 @@ const agents: AgentInfo[] = [
 ].map(([id, name, writable, installed], i) => ({
   id: String(id), harness: String(id).split(':')[0], account: String(id).split(':')[1] ?? null,
   name: String(name), writable: !!writable, installed: !!installed,
-  primary: i < 5, sessionCount: 0
+  primary: i < 5, sessionCount: 0, bytes: 0
 }));
 const models = ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.3-astra', 'deepseek-v3.2', 'gemini-3-pro', 'gpt-5.2', 'grok-code-fast-1'];
 const projects = [
@@ -73,7 +73,14 @@ function createSummary(i: number, agent: number, time: number): SessionSummary {
     project, cwd: project === 'dotfiles' ? '/home/alex/.dotfiles' : '/home/alex/dev/' + project,
     gitBranch: i % 10 === 6 ? null : branch, model: models[agent],
     startedAt: iso(time - (20 + i * 17 % 155) * 60000), updatedAt: iso(time),
-    location: '/home/alex/.' + agents[agent].id + '/sessions/' + id + '.jsonl', parentId: null
+    location: '/home/alex/.' + agents[agent].id + '/sessions/' + id + '.jsonl', parentId: null,
+    // Sizes span bytes to hundreds of MB, like real agent stores; a few
+    // OpenCode rows stay unmeasured (null) as they do right after launch.
+    size: agents[agent].harness === 'opencode' && i % 9 === 4 ? null : Math.round(((i * 7919) % 1000) ** 2.6 / 3 + 2400 + (i % 5) * 900),
+    originalTitle: null,
+    pinned: i === 2 || i === 9,
+    tags: i % 11 === 0 ? ['auth', 'backend'] : i % 13 === 5 ? ['perf'] : i === 2 ? ['release'] : [],
+    note: i === 9 ? 'Pick up from the failing retry test; Codex has the latest diff.' : null,
   };
 }
 for (let i = 0; i < 120; i++) {
@@ -97,9 +104,10 @@ function folders() {
   const map = new Map<string, ProjectInfo>();
   for (const { summary: s } of sessions) {
     if (!s.cwd) continue;
-    const folder = map.get(s.cwd) ?? { name: s.project!, path: s.cwd, agents: [] as string[], sessionCount: 0, lastActive: s.updatedAt };
+    const folder = map.get(s.cwd) ?? { name: s.project!, path: s.cwd, agents: [] as string[], sessionCount: 0, lastActive: s.updatedAt, bytes: 0 };
     if (!folder.agents.includes(s.agent)) folder.agents.push(s.agent);
     folder.sessionCount++;
+    folder.bytes += s.size ?? 0;
     map.set(s.cwd, folder);
   }
   return [...map.values()];
@@ -208,12 +216,56 @@ function respond(cmd: string, args: Record<string, unknown>) {
     case 'status': case 'rescan':
       if (cmd === 'rescan') scannedAt = iso(Date.now());
       return { sessions: sessions.length, scannedAt };
-    case 'agents': return agents.map(a => ({ ...a, sessionCount: sessions.filter(s => s.summary.agent === a.id).length }));
+    case 'agents': return agents.map(a => {
+      const own = sessions.filter(s => s.summary.agent === a.id);
+      return { ...a, sessionCount: own.length, bytes: own.reduce((n, s) => n + (s.summary.size ?? 0), 0) };
+    });
     case 'projects': return folders();
+    case 'tags': {
+      const counts = new Map<string, number>();
+      for (const { summary } of sessions) for (const t of summary.tags) counts.set(t, (counts.get(t) ?? 0) + 1);
+      return [...counts].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    }
+    case 'annotate': {
+      const r = lookup(String(args.key)), p = args.patch as AnnotationPatch, s = r.summary;
+      if (p.pinned !== undefined) s.pinned = p.pinned;
+      if (p.tags) s.tags = [...new Set(p.tags.map(t => t.trim().replace(/^#/, '').replace(/\s+/g, '-').toLowerCase()).filter(Boolean))];
+      if (p.note !== undefined) s.note = p.note?.trim() || null;
+      if (p.title !== undefined) {
+        const own = p.title?.trim() || null, agentTitle = s.originalTitle ?? s.title;
+        s.title = own ?? agentTitle; s.originalTitle = own ? agentTitle : null;
+      }
+      return s;
+    }
+    case 'delete_sessions': {
+      const { keys, force } = args.request as DeleteRequest;
+      const result: DeleteResult = { deleted: [], freed: 0, skipped: [] };
+      for (const key of keys) {
+        const r = sessions.find(x => x.summary.key === key);
+        if (!r) { result.skipped.push({ key, reason: 'no longer exists' }); continue; }
+        if (!force && Date.now() - Date.parse(r.summary.updatedAt ?? r.summary.startedAt) < 120000) {
+          result.skipped.push({ key, reason: 'written to in the last 2 minutes; it may still be open' }); continue;
+        }
+        sessions.splice(sessions.indexOf(r), 1);
+        result.deleted.push(key); result.freed += r.summary.size ?? 0;
+      }
+      return result;
+    }
     case 'list_sessions': {
-      const { text, project, agent, offset = 0, limit } = args.query as SessionQuery;
+      const { text, project, agent, tag, pinned, sort = 'recent', offset = 0, limit } = args.query as SessionQuery;
+      const needle = text?.toLowerCase();
       const rows = sessions.map(s => s.summary).filter(s => (!project || s.cwd === project) && (!agent || s.agent === agent) &&
-        (!text || [s.title, s.project, s.gitBranch, s.id, s.model].some(v => v?.toLowerCase().includes(text.toLowerCase()))));
+        (!tag || s.tags.includes(tag)) && (!pinned || s.pinned) &&
+        (!needle || [s.title, s.project, s.gitBranch, s.id, s.model, s.note, ...s.tags].some(v => v?.toLowerCase().includes(needle))));
+      const at = (s: SessionSummary) => Date.parse(s.updatedAt ?? s.startedAt);
+      const order: Record<string, (a: SessionSummary, b: SessionSummary) => number> = {
+        recent: (a, b) => Number(b.pinned) - Number(a.pinned) || at(b) - at(a),
+        oldest: (a, b) => at(a) - at(b),
+        started: (a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt),
+        size: (a, b) => (b.size ?? -1) - (a.size ?? -1),
+        title: (a, b) => (a.title ?? '\uffff').localeCompare(b.title ?? '\uffff'),
+      };
+      rows.sort(order[sort]);
       return { items: rows.slice(offset, offset + Math.min(500, limit || 100)), offset, total: rows.length };
     }
     case 'session_detail': {

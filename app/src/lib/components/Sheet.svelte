@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { X } from '@lucide/svelte';
+  import Edit from './Edit.svelte';
+  import Delete from './Delete.svelte';
   import Search from './Search.svelte';
   import Mode from './Mode.svelte';
   import Transfer from './Transfer.svelte';
@@ -12,11 +14,13 @@
   let settings = $state({ ...lib.settings }), error = $state('');
   const keys = [
     [modifier + ' K or /', 'Search sessions and messages'], ['J K / ↓ ↑', 'Navigate sessions'], ['Enter', 'Focus transcript'],
+    ['S', 'Focus sort · use ↑ ↓ to choose'], ['P', 'Pin or unpin session'], ['E', 'Edit title, tags and note'],
+    ['D', 'Open or close cleanup'], ['Delete', 'Review deletion of selected sessions'],
     ['O', 'Open in terminal'], ['M', 'Move or copy'], ['R', 'Rescan library'], ['Shift + click', 'Extend message selection'], ['Esc', 'Close or clear selection'], ['?', 'Show shortcuts']
   ];
   onMount(() => {
     dialog.showModal();
-    dialog.querySelector<HTMLElement>('input, .target, .primary')?.focus();
+    dialog.querySelector<HTMLElement>(lib.sheet==='delete'?'.cancel':'input, .target, .primary')?.focus();
     return () => dialog.close();
   });
   async function save(e: SubmitEvent) {
@@ -35,6 +39,8 @@
   <div class="sheet">
     <button class="icon close" title="Close" disabled={lib.busy} onclick={()=>lib.close()}><X size={17}/></button>
     {#if lib.sheet==='search'}<Search/>
+    {:else if lib.sheet==='edit'}<Edit/>
+    {:else if lib.sheet==='delete'}<Delete/>
     {:else if lib.sheet==='transfer'}<Transfer/>
     {:else if lib.sheet==='settings'}
       <form onsubmit={save}>

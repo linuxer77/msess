@@ -487,6 +487,40 @@ impl ClaudeStore {
             .or_else(|| dirs_home().map(|h| Self::new(h.join(".claude").join("projects"))))
     }
 
+    /// Every top-level session file under the root, unread.
+    pub(crate) fn list_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        if self.root.is_dir() {
+            Self::collect_jsonl(&self.root, &mut files);
+        }
+        files
+    }
+
+    /// [`Store::discover`]'s metadata for one file, for incremental
+    /// rediscovery. Teammate lineage resolves against sibling filenames, as
+    /// on `load`, since the rest of the store isn't being re-read.
+    pub(crate) fn discover_file(&self, path: &Path) -> Option<Discovered<PathBuf>> {
+        let text = fs::read_to_string(path).ok()?;
+        let records = scan_records(&text);
+        let mut meta = meta_from_records(&records);
+        if meta.id.is_empty() {
+            meta.id = jsonl::file_id(path);
+        }
+        if meta.lineage.is_none()
+            && let Some(prefix) = team_lead_prefix(&records)
+            && let Some(parent) = self.resolve_team_lead(&prefix, &meta.id)
+        {
+            meta.lineage = Some(Lineage {
+                parent,
+                relation: Relation::Spawn,
+            });
+        }
+        Some(Discovered {
+            meta,
+            reference: path.to_path_buf(),
+        })
+    }
+
     fn collect_jsonl(dir: &Path, out: &mut Vec<PathBuf>) {
         // An unreadable directory lists nothing.
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

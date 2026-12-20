@@ -6,7 +6,11 @@
 import type {
   AgentId,
   AgentInfo,
+  AnnotationPatch,
   ContentHit,
+  DeleteRequest,
+  DeleteResult,
+  TagInfo,
   LibraryStatus,
   MessageItem,
   Page,
@@ -57,7 +61,14 @@ export const api = {
   blockFull: (key: string, message: number, block: number) =>
     call<string>("block_full", { key, message, block }),
 
-  /** Full-text fuzzy search across contents. Slow-ish: debounce it. */
+  /** Pin, tag, note, or rename a session (msess's own data). Returns the updated row. */
+  annotate: (key: string, patch: AnnotationPatch) => call<SessionSummary>("annotate", { key, patch }),
+  /** Tags in use, most used first. */
+  tags: () => call<TagInfo[]>("tags"),
+  /** Delete sessions: system trash by default; recently active ones are skipped unless `force`. */
+  deleteSessions: (request: DeleteRequest) => call<DeleteResult>("delete_sessions", { request }),
+
+  /** Exact-phrase search across contents (case-insensitive unless the pattern has capitals). Cached on disk: ~0.3 s. */
   searchContent: (pattern: string, limit = 30) => call<ContentHit[]>("search_content", { pattern, limit }),
 
   transfer: (request: TransferRequest) => call<TransferResult>("transfer", { request }),
@@ -70,6 +81,16 @@ export const api = {
   getSettings: () => call<Settings>("get_settings"),
   setSettings: (settings: Settings) => call<Settings>("set_settings", { settings }),
 };
+
+/**
+ * Sessions appeared, vanished, or changed on disk (background refresh after
+ * launch or when the window regains focus). Returns an unsubscribe function.
+ */
+export async function onLibraryChanged(cb: () => void): Promise<() => void> {
+  if (!inTauri) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen("library://changed", () => cb());
+}
 
 /**
  * Background-derived titles changed (untitled sessions get their first prompt).

@@ -1,3 +1,5 @@
+<p align="center"><img src="brand/logo.png" alt="msess" width="560"></p>
+
 # msess
 
 Browse every AI coding-agent session on your machine and move one into
@@ -40,7 +42,39 @@ msess show <key>                     # stats and messages
 msess search "relay bug"             # full-text search
 msess move <key> --to codex --open   # copy into Codex and open it
 msess move <key> --to opencode --remove-source --range 0..120
+
+msess list --sort size               # also: recent (default), oldest, started, title
+msess list --tag backend             # or --pinned
+msess pin <key>                      # unpin, tag <key> a b, note <key> "text", rename <key> "title"
+msess tags                           # tags in use
+msess du                             # disk use per agent and project, largest sessions
+msess rm <key>...                    # preview; add --yes to move to the trash
+msess rm <key>... --yes --permanent  # delete for good
 ```
+
+## Your own labels: pins, tags, notes, renames
+
+Stored only by msess, in `~/.local/share/msess/annotations.json` (macOS
+`~/Library/Application Support/msess`, Windows `%APPDATA%\msess`). Nothing is
+written into an agent's files, so renaming a session in msess doesn't rename it
+in Claude Code. Moving or copying a session with msess carries its tags, note
+and title along (a move also keeps the pin). Unlike the cache, this file is
+your data: don't delete it.
+
+## Disk usage and cleanup
+
+A session's size is its file plus what belongs to it: Claude Code's
+`<session-id>/` folder (subagent transcripts, saved tool output), Antigravity's
+database side files and `brain/<id>/` folder. OpenCode keeps every session in
+one database; its size is that session's stored messages, measured in the
+background after launch.
+
+Deleting moves those files to the system trash (restorable from your file
+manager) unless you choose permanent. Sessions written to in the last two
+minutes are skipped unless you insist, since their agent may still have them
+open. OpenCode sessions go through OpenCode itself: trashing archives them
+(OpenCode's own reversible removal, which frees no space), permanent runs
+`opencode session delete`.
 
 ## How moving works
 
@@ -57,4 +91,25 @@ tools, and your project files stay where they are.
 
 The UI never holds a transcript: listing reads metadata only, sessions are
 parsed on demand with at most three cached, messages arrive in pages of 100
-with long blocks truncated, and full-text search parses one session at a time.
+with long blocks truncated, and full-text search reads one session at a time.
+
+## Speed: what msess keeps on disk
+
+Everything lives in `~/.cache/msess` (macOS `~/Library/Caches/msess`,
+Windows `%LOCALAPPDATA%\msess`) and can be deleted at any time.
+
+- `sessions.json`: the session list from the last scan, with a change marker
+  per session (file mtime and size, plus a SQLite `-wal` beside it). The app
+  shows it at once on launch, then re-reads only sessions whose marker moved.
+  The same check runs when the window regains focus (about 20 ms when nothing
+  changed). OpenCode keeps every session in one database and is re-listed with
+  one query.
+- `search/`: each session's searchable text (no tool output), zstd-compressed,
+  about 16 MB for 750 sessions. Content search reads these instead of parsing
+  every transcript: about a quarter second instead of ten. Built in the
+  background after the first launch.
+- `titles.json`: titles derived from first prompts for untitled sessions.
+
+**Rescan** (`R` in the app, `msess --rescan` on the CLI) forgets all of it and
+reads every session again: use it if the list ever looks wrong. A new msess
+version discards old caches by itself.

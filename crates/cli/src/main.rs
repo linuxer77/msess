@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use msess_core::{Library, SessionQuery, TransferMode, TransferRequest, launch};
+use msess_core::{Library, SessionQuery, SortKey, TransferMode, TransferRequest, launch};
 
 #[derive(Parser)]
 #[command(name = "msess", version, about = "Browse and move AI agent sessions between tools")]
@@ -12,6 +12,10 @@ struct Cli {
     /// Print JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
+    /// Re-read every session instead of only those that changed since the
+    /// last run (rebuilds the saved list and search cache).
+    #[arg(long, global = true)]
+    rescan: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -30,12 +34,51 @@ enum Cmd {
         /// Only this working directory.
         #[arg(long)]
         project: Option<String>,
-        /// Filter by title, project, id, branch, or model.
+        /// Filter by title, project, id, branch, model, tags, or note.
         #[arg(long, short)]
         filter: Option<String>,
+        /// Only sessions with this tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Only pinned sessions.
+        #[arg(long)]
+        pinned: bool,
+        /// recent (default) | oldest | started | size | title
+        #[arg(long, default_value = "recent", value_parser = parse_sort)]
+        sort: SortKey,
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
+    /// Disk usage per agent and project, and the largest sessions.
+    Du {
+        /// How many of the largest sessions to show.
+        #[arg(long, default_value_t = 15)]
+        top: usize,
+    },
+    /// Delete sessions (to the system trash unless --permanent). Shows what
+    /// would go without --yes.
+    Rm {
+        keys: Vec<String>,
+        #[arg(long)]
+        permanent: bool,
+        /// Also delete sessions written to in the last 2 minutes.
+        #[arg(long)]
+        force: bool,
+        /// Actually delete.
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Pin a session (pinned sessions lead the list).
+    Pin { key: String },
+    Unpin { key: String },
+    /// Set a session's tags (replaces them; none clears).
+    Tag { key: String, tags: Vec<String> },
+    /// Set a session's note (empty clears).
+    Note { key: String, text: Option<String> },
+    /// Give a session your own title in msess (empty restores the agent's).
+    Rename { key: String, title: Option<String> },
+    /// Tags in use, with counts.
+    Tags,
     /// Show a session's stats and messages.
     Show {
         key: String,
@@ -73,6 +116,24 @@ enum Cmd {
     Open { key: String },
 }
 
+fn parse_sort(s: &str) -> Result<SortKey, String> {
+    serde_json::from_value(serde_json::Value::String(s.to_string()))
+        .map_err(|_| "expected recent, oldest, started, size, or title".to_string())
+}
+
+/// 1536 → "1.5 KB".
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    #[allow(clippy::cast_precision_loss)]
+    let mut n = bytes as f64;
+    let mut u = 0;
+    while n >= 1024.0 && u < UNITS.len() - 1 {
+        n /= 1024.0;
+        u += 1;
+    }
+    if u == 0 { format!("{bytes} B") } else { format!("{n:.1} {}", UNITS[u]) }
+}
+
 fn parse_range(s: &str) -> Result<(usize, usize), String> {
     let (a, b) = s.split_once("..").ok_or("expected START..END")?;
     Ok((a.parse().map_err(|_| "bad start")?, b.parse().map_err(|_| "bad end")?))
@@ -99,7 +160,14 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> msess_core::Result<()> {
     let json = cli.json;
-    let mut lib = Library::scan();
+    let mut lib = if cli.rescan {
+        let lib = Library::scan();
+        lib.clear_caches();
+        let _ = lib.save_index();
+        lib
+    } else {
+        Library::open()
+    };
     // Untitled sessions get their first prompt as a title (cached on disk).
     if matches!(cli.cmd, Cmd::List { .. } | Cmd::Search { .. }) {
         lib.fill_titles();
@@ -120,8 +188,8 @@ fn run(cli: Cli) -> msess_core::Result<()> {
                 println!("{:>4}  {:<24} {}", p.session_count, p.name, p.path);
             }
         }),
-        Cmd::List { agent, project, filter, limit } => {
-            let page = lib.list(&SessionQuery { agent, project, text: filter, offset: 0, limit });
+        Cmd::List { agent, project, filter, tag, pinned, sort, limit } => {
+            let page = lib.list(&SessionQuery { agent, project, text: filter, tag, pinned, sort, offset: 0, limit });
             print(json, &page, |page| {
                 for s in &page.items {
                     println!(
@@ -191,6 +259,95 @@ fn run(cli: Cli) -> msess_core::Result<()> {
                 println!("opened in {term}");
             }
         }
+        Cmd::Du { top } => {
+            let sizes = msess_core::storage::opencode_sizes(&lib.unmeasured().iter().map(|(_, id)| id.clone()).collect::<Vec<_>>());
+            let by_key: std::collections::HashMap<String, u64> = lib
+                .unmeasured()
+                .into_iter()
+                .filter_map(|(k, id)| Some((k, *sizes.get(&id)?)))
+                .collect();
+            lib.set_sizes(&by_key);
+            let _ = lib.save_index();
+            let agents = lib.agents();
+            let mut projects = lib.projects();
+            projects.sort_by_key(|p| std::cmp::Reverse(p.bytes));
+            let largest = lib.list(&SessionQuery { sort: SortKey::Size, limit: top, ..SessionQuery::default() });
+            if json {
+                let v = serde_json::json!({ "agents": agents, "projects": projects, "largest": largest.items });
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else {
+                let total: u64 = agents.iter().map(|a| a.bytes).sum();
+                println!("{} across {} sessions\n", human(total), lib.len());
+                for a in agents.iter().filter(|a| a.session_count > 0) {
+                    println!("{:>10}  {:<26} {:>5} sessions", human(a.bytes), a.name, a.session_count);
+                }
+                println!("\nLargest projects");
+                for p in projects.iter().take(10) {
+                    println!("{:>10}  {:<24} {}", human(p.bytes), p.name, p.path);
+                }
+                println!("\nLargest sessions");
+                for s in &largest.items {
+                    println!(
+                        "{:>10}  {:<22} {}\n            {}",
+                        human(s.size.unwrap_or(0)),
+                        s.agent,
+                        s.title.as_deref().unwrap_or("(untitled)"),
+                        s.key
+                    );
+                }
+            }
+        }
+        Cmd::Rm { keys, permanent, force, yes } => {
+            if !yes {
+                let mut total = 0;
+                for k in &keys {
+                    let s = lib.summary(k)?;
+                    total += s.size.unwrap_or(0);
+                    println!("{:>10}  {:<22} {}", human(s.size.unwrap_or(0)), s.agent, s.title.as_deref().unwrap_or("(untitled)"));
+                }
+                println!(
+                    "\nWould {} {} session(s), {}. Add --yes to do it.",
+                    if permanent { "permanently delete" } else { "move to trash" },
+                    keys.len(),
+                    human(total)
+                );
+                return Ok(());
+            }
+            let r = lib.delete(&msess_core::DeleteRequest { keys, permanent, force })?;
+            print(json, &r, |r| {
+                println!("removed {} session(s), freed {}", r.deleted.len(), human(r.freed));
+                for s in &r.skipped {
+                    println!("skipped {}: {}", s.key, s.reason);
+                }
+            });
+        }
+        Cmd::Pin { key } => annotate(&mut lib, json, &key, msess_core::AnnotationPatch { pinned: Some(true), ..Default::default() })?,
+        Cmd::Unpin { key } => annotate(&mut lib, json, &key, msess_core::AnnotationPatch { pinned: Some(false), ..Default::default() })?,
+        Cmd::Tag { key, tags } => annotate(&mut lib, json, &key, msess_core::AnnotationPatch { tags: Some(tags), ..Default::default() })?,
+        Cmd::Note { key, text } => annotate(&mut lib, json, &key, msess_core::AnnotationPatch { note: Some(text), ..Default::default() })?,
+        Cmd::Rename { key, title } => annotate(&mut lib, json, &key, msess_core::AnnotationPatch { title: Some(title), ..Default::default() })?,
+        Cmd::Tags => print(json, &lib.tags(), |tags| {
+            for t in tags {
+                println!("{:>4}  #{}", t.count, t.name);
+            }
+        }),
     }
+    Ok(())
+}
+
+fn annotate(lib: &mut Library, json: bool, key: &str, patch: msess_core::AnnotationPatch) -> msess_core::Result<()> {
+    let s = lib.annotate(key, &patch)?;
+    print(json, &s, |s| {
+        let tags: Vec<String> = s.tags.iter().map(|t| format!("#{t}")).collect();
+        println!(
+            "{}{}  {}",
+            if s.pinned { "📌 " } else { "" },
+            s.title.as_deref().unwrap_or("(untitled)"),
+            tags.join(" ")
+        );
+        if let Some(n) = &s.note {
+            println!("  note: {n}");
+        }
+    });
     Ok(())
 }

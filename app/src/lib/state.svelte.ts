@@ -1,10 +1,19 @@
 import { tick, flushSync } from 'svelte';
-import { api, errorMessage } from './api';
-import type { AgentInfo, LibraryStatus, ProjectInfo, SessionSummary, Settings, SessionDetail, MessageItem } from './types';
+import { api, errorMessage, inTauri } from './api';
+import type { AgentInfo, AnnotationPatch, TagInfo, SortKey, SessionQuery, LibraryStatus, ProjectInfo, SessionSummary, Settings, SessionDetail, MessageItem } from './types';
 
 export const rowHeight = 74;
 const pageSize = 100;
-type Sheet = 'search' | 'transfer' | 'settings' | 'keys';
+
+// The browser mock reuses mutable summaries. Raw keyed rows need fresh
+// identities when a measurement or annotation changes without reordering.
+export async function listPage(query: SessionQuery) {
+  const page = await api.listSessions(query);
+  return inTauri ? page : { ...page, items: page.items.map(row => ({ ...row })) };
+}
+
+export type Removal = Pick<SessionSummary, 'key' | 'id' | 'title' | 'agent' | 'harness' | 'size'>;
+type Sheet = 'edit' | 'delete' | 'search' | 'transfer' | 'settings' | 'keys';
 class Library {
   status = $state<LibraryStatus>();
   agents = $state<AgentInfo[]>([]);
@@ -18,6 +27,15 @@ class Library {
   filter = $state('');
   agent = $state('');
   project = $state('');
+  tags = $state.raw<TagInfo[]>([]);
+  tag = $state('');
+  pinned = $state(false);
+  sort = $state<SortKey>('recent');
+  saving = $state(false);
+  cleanup = $state(false);
+  usage = $derived(this.agents.reduce((sum, a) => sum + a.bytes, 0));
+  removal = $state.raw<Removal[]>([]);
+  afterDelete?: (keys: string[]) => void;
   rows = $state.raw<(SessionSummary | undefined)[]>([]);
   total = $state(0);
   loading = $state(false);
@@ -62,14 +80,53 @@ class Library {
     try { await navigator.clipboard.writeText(text); this.notify('Copied', false); }
     catch (e) { this.notify(e); }
   }
+  edit() {
+    if (!this.active || this.saving) return;
+    this.source = this.active;
+    this.sheet = 'edit';
+  }
+  async pin(row = this.active) {
+    if (!row || this.saving) return;
+    try { await this.annotate(row.key, { pinned: !row.pinned }); }
+    catch (e) { this.notify(e); }
+  }
+  async annotate(key: string, patch: AnnotationPatch) {
+    this.saving = true;
+    try {
+      const updated = { ...await api.annotate(key, patch) };
+      this.rows = this.rows.map(r => r?.key === key ? updated : r);
+      if (this.active?.key === key) this.active = { ...updated };
+      if (patch.tags) void this.loadTags();
+      // Reconcile membership and ordering at page boundaries with the backend.
+      if ((patch.pinned !== undefined && (this.sort === 'recent' || this.pinned))
+        || (patch.title !== undefined && this.sort === 'title')
+        || (patch.tags && this.tag) || this.queryText) {
+        await this.reload(this.active?.key);
+      }
+    } finally { this.saving = false; }
+  }
+  confirmDelete(rows: Removal[] = this.active ? [this.active] : [], done?: (keys: string[]) => void) {
+    if (!rows.length || this.sheet || this.saving) return;
+    this.removal = rows;
+    this.afterDelete = done;
+    this.sheet = 'delete';
+  }
+  private tagRequest = 0;
+  async loadTags() {
+    const id = ++this.tagRequest;
+    try {
+      const tags = await api.tags();
+      if (id === this.tagRequest) this.tags = tags;
+    } catch (e) { this.notify(e); }
+  }
   private scanId = 0;
-  async scan(rescan = false, afterTransfer = false) {
-    if (this.scanning && !afterTransfer) return;
+  async scan(rescan = false, reset = false, force = false) {
+    if (this.scanning && !reset && !force) return;
     const scan = ++this.scanId;
     this.scanning = true;
     try {
       const status = await (rescan ? api.rescan() : api.status());
-      const [agents, projects] = await Promise.all([api.agents(), api.projects()]);
+      const [agents, projects] = await Promise.all([api.agents(), api.projects(), this.loadTags()]);
       if (scan !== this.scanId) return;
       this.now = Date.now();
       this.agents = agents.sort((a, b) => Number(b.primary) - Number(a.primary));
@@ -77,13 +134,13 @@ class Library {
       this.status = status;
       if (!projects.some(p => p.path === this.project)) this.project = '';
       if (!agents.some(a => a.id === this.agent)) this.agent = '';
-      await this.reload(afterTransfer ? undefined : this.active?.key);
+      await this.reload(reset ? undefined : this.active?.key);
     } catch (e) { this.notify(e); }
     finally { if (scan === this.scanId) this.scanning = false; }
   }
-  filterBy(agent = '', project = '') {
+  filterBy(agent = '', project = '', tag = '', pinned = false) {
     if (window.innerWidth < 896) this.collapsed = true;
-    this.agent = agent; this.project = project; this.filter = '';
+    this.agent = agent; this.project = project; this.tag = tag; this.pinned = pinned; this.filter = '';
     this.reload();
   }
   typeFilter(value: string) {
@@ -91,35 +148,63 @@ class Library {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.reload(), 120);
   }
+  private list(offset: number) {
+    return listPage({
+      agent: this.agent || null, project: this.project || null, text: this.queryText || null,
+      tag: this.tag || null, pinned: this.pinned, sort: this.sort, offset, limit: pageSize
+    });
+  }
   async reload(keep?: string, hit: number | null = null) {
     clearTimeout(this.timer);
     this.queryText = this.filter.trim();
-    const previous = this.position;
     const id = ++this.queryId;
     this.pending.clear();
     this.loading = true; this.failed = false;
-    this.rows = []; this.total = 0;
-    this.position = -1;
-    document.getElementById('sessions')?.scrollTo(0, 0);
-    if (!keep) this.clearSession();
-    await this.page(0);
-    if (id !== this.queryId) return;
-    if (keep && previous >= pageSize && previous < this.total) {
-      await this.page(previous);
+    const list = document.getElementById('sessions');
+    if (!keep) {
+      this.rows = []; this.total = 0; this.position = -1;
+      list?.scrollTo(0, 0);
+      this.clearSession();
+    }
+    try {
+      // Retain the visible rows until their replacement is ready. A delete
+      // can move the last item onto the preceding page.
+      const first = await this.list(0);
       if (id !== this.queryId) return;
-    }
-    this.loading = false;
-    const pos = keep === undefined ? 0 : this.rows.findIndex(r => r?.key === keep);
-    if (this.total) {
-      this.selectAt(Math.max(0, pos), hit, !!keep);
-    }
-    else this.clearSession();
+      const rows: (SessionSummary | undefined)[] = first.items.slice();
+      rows.length = first.total;
+      const previous = Math.max(0, this.position);
+      const near = Math.min(previous, first.total - 1);
+      if (keep && first.total) {
+        const top = Math.floor((list?.scrollTop ?? 0) / rowHeight);
+        const bottom = top + Math.ceil((list?.clientHeight ?? 0) / rowHeight);
+        const offsets = new Set([near - 1, near, near + 1, top, bottom].map(i => Math.floor(i / pageSize) * pageSize));
+        await Promise.all([...offsets].filter(n => n > 0 && n < first.total).map(async offset => {
+          const page = await this.list(offset);
+          page.items.forEach((row, i) => rows[offset + i] = row);
+        }));
+        if (id !== this.queryId) return;
+      }
+      this.rows = rows; this.total = first.total;
+      // A keyboard or mouse selection during refresh supersedes the old one.
+      if (keep && this.active) keep = this.active.key;
+      const pos = keep ? rows.findIndex(r => r?.key === keep) : 0;
+      if (!first.total) { this.position = -1; this.clearSession(); }
+      else if (keep && pos >= 0 && this.active?.key === keep) {
+        this.active = { ...rows[pos]! };
+        this.position = pos;
+        if (previous !== pos && list && previous * rowHeight >= list.scrollTop &&
+          previous * rowHeight < list.scrollTop + list.clientHeight) this.selectAt(pos);
+      } else this.selectAt(keep ? near : 0, hit);
+    } catch (e) {
+      if (id === this.queryId) { this.failed = true; this.notify(e); }
+    } finally { if (id === this.queryId) this.loading = false; }
   }
   page(index: number) {
     const offset = Math.floor(index / pageSize) * pageSize;
     if (this.pending.has(offset)) return this.pending.get(offset)!;
     const id = this.queryId;
-    const task = api.listSessions({ agent: this.agent || null, project: this.project || null, text: this.queryText || null, offset, limit: pageSize })
+    const task = this.list(offset)
       .then(page => {
         if (id !== this.queryId) return;
         const rows = this.rows.slice();
@@ -132,18 +217,20 @@ class Library {
     this.pending.set(offset, task);
     return task;
   }
+  refreshLibrary() { return this.scan(false, false, true); }
   private titleTimer: ReturnType<typeof setTimeout> | undefined;
   /** Patch titles of already-loaded rows in place (no reset, no scroll jump). */
   refreshTitles() {
     clearTimeout(this.titleTimer);
     this.titleTimer = setTimeout(async () => {
       if (this.loading) return;
+      if (this.sort === 'title') { await this.reload(this.active?.key); return; }
       const id = this.queryId;
       const offsets = new Set<number>();
       this.rows.forEach((r, i) => { if (r) offsets.add(Math.floor(i / pageSize) * pageSize); });
       for (const offset of offsets) {
         try {
-          const page = await api.listSessions({ agent: this.agent || null, project: this.project || null, text: this.queryText || null, offset, limit: pageSize });
+          const page = await this.list(offset);
           if (id !== this.queryId) return;
           const titles = new Map(page.items.map(r => [r.key, r.title]));
           let changed = false;
@@ -160,7 +247,7 @@ class Library {
     }, 400);
   }
   ensure(start: number, end: number) {
-    if (this.failed) return;
+    if (this.failed || this.loading) return;
     for (let i = Math.floor(start / pageSize) * pageSize; i < end; i += pageSize)
       if (!this.rows[i]) this.page(i);
   }
@@ -222,7 +309,7 @@ class Library {
       if (current !== this.requestId) return;
       if (index < 0) {
         // A global result may be outside the current project or loaded pages.
-        this.agent = ''; this.project = ''; this.filter = session.id;
+        this.agent = ''; this.project = ''; this.tag = ''; this.pinned = false; this.filter = session.id;
         await this.reload(undefined, hit);
         if (this.filter !== session.id) return;
       } else {
@@ -258,7 +345,12 @@ class Library {
     const ghost = document.getElementById('ghost');
     if (ghost) event.dataTransfer.setDragImage(ghost, 12, 14);
   }
-  close() { if (!this.busy) this.sheet = undefined; }
+  close() {
+    if (this.busy) return;
+    this.sheet = undefined;
+    this.removal = [];
+    this.afterDelete = undefined;
+  }
   async open(key = this.active?.key) {
     if (!key) return;
     try { this.notify('Opened in ' + await api.openSession(key), false); }

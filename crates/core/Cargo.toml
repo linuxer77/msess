@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zstd = { version = "0.13", default-features = false }
+rusqlite = { version = "0.40.1", features = ["bundled"] }
+trash = "5.4"
 txcript.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -22,6 +22,8 @@ pub struct AgentInfo {
     pub session_count: usize,
     /// One of the four headline agents (always shown).
     pub primary: bool,
+    /// Disk used by this agent's sessions (measured ones; see `SessionSummary::size`).
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,6 +37,8 @@ pub struct ProjectInfo {
     /// Agent ids with sessions in this project.
     pub agents: Vec<String>,
     pub last_active: Option<DateTime<Utc>>,
+    /// Disk used by this project's sessions.
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +65,96 @@ pub struct SessionSummary {
     pub location: String,
     /// When this session was itself moved/forked from another.
     pub parent_id: Option<String>,
+    /// Bytes on disk: the session file plus what belongs to it (Claude
+    /// Code's subagent/tool-result folder, Antigravity's WAL and brain
+    /// folder). For OpenCode, the session's rows in its shared database.
+    /// `None` until measured.
+    pub size: Option<u64>,
+    /// The agent's own title when the user renamed the session in msess
+    /// (`title` is then the user's).
+    pub original_title: Option<String>,
+    // ── the user's own annotations, stored only by msess ──
+    pub pinned: bool,
+    pub tags: Vec<String>,
+    pub note: Option<String>,
+}
+
+/// Every tag in use, with how many sessions carry it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagInfo {
+    pub name: String,
+    pub count: usize,
+}
+
+/// A change to a session's annotations. Absent fields are left as they are;
+/// `title: Some(None)`/`note: Some(None)` (JSON `null`) clears.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AnnotationPatch {
+    pub pinned: Option<bool>,
+    pub tags: Option<Vec<String>>,
+    #[serde(deserialize_with = "double_option")]
+    pub note: Option<Option<String>>,
+    #[serde(deserialize_with = "double_option")]
+    pub title: Option<Option<String>>,
+}
+
+/// `Some(None)` for an explicit JSON `null`, `None` for an absent field.
+fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// List order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SortKey {
+    /// Last activity, newest first (default).
+    #[default]
+    Recent,
+    /// Last activity, oldest first.
+    Oldest,
+    /// Start time, newest first.
+    Started,
+    /// Size on disk, largest first (unmeasured last).
+    Size,
+    /// Title A–Z.
+    Title,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRequest {
+    pub keys: Vec<String>,
+    /// Remove for good instead of moving to the system trash.
+    #[serde(default)]
+    pub permanent: bool,
+    /// Also delete sessions written to in the last few minutes (possibly
+    /// still open in their agent). Skipped otherwise.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteResult {
+    /// Sessions removed (or, for OpenCode without `permanent`, archived).
+    pub deleted: Vec<String>,
+    /// Bytes freed on disk (an OpenCode archive frees none).
+    pub freed: u64,
+    /// Sessions left alone, with the reason.
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Skipped {
+    pub key: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -71,6 +165,15 @@ pub struct SessionQuery {
     pub project: Option<String>,
     /// Case-insensitive match over title, project, id, branch, and model.
     pub text: Option<String>,
+    /// Only sessions carrying this tag.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Only pinned sessions.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Order. Pinned sessions come first in `Recent` order.
+    #[serde(default)]
+    pub sort: SortKey,
     pub offset: usize,
     /// 0 means the default page size.
     pub limit: usize,

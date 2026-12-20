@@ -197,6 +197,222 @@ pub fn discover_with(mut on_store: impl FnMut(HarnessId, usize)) -> Vec<Session>
     out
 }
 
+/// A [`Session`] in a form a caller can store and restore without touching
+/// the backend: a persistent session list.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Snapshot {
+    pub harness: HarnessId,
+    pub meta: Meta,
+    pub updated_at: Option<DateTime<Utc>>,
+    /// The file behind a file-backed session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// The database id behind a database-backed session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl Session {
+    /// This session as a [`Snapshot`]. `None` for remote sessions, which a
+    /// local list can't restore.
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        let (path, id) = match &self.locator {
+            Locator::Path(p) => (Some(p.clone()), None),
+            #[cfg(any(feature = "opencode", feature = "hermes"))]
+            Locator::Id(i) => (None, Some(i.clone())),
+            #[allow(unreachable_patterns)]
+            _ => return None,
+        };
+        Some(Snapshot {
+            harness: self.harness,
+            meta: self.meta.clone(),
+            updated_at: self.updated_at,
+            path,
+            id,
+        })
+    }
+
+    /// Rebuild a session from a [`Snapshot`]. `None` when the snapshot names
+    /// a database id but this build has no database backends.
+    #[must_use]
+    pub fn from_snapshot(snapshot: Snapshot) -> Option<Session> {
+        let locator = match (snapshot.path, snapshot.id) {
+            (Some(p), _) => Locator::Path(p),
+            #[cfg(any(feature = "opencode", feature = "hermes"))]
+            (None, Some(i)) => Locator::Id(i),
+            _ => return None,
+        };
+        Some(Session {
+            harness: snapshot.harness,
+            meta: snapshot.meta,
+            updated_at: snapshot.updated_at,
+            locator,
+        })
+    }
+
+    /// The file behind a file-backed session.
+    #[must_use]
+    pub fn file(&self) -> Option<&Path> {
+        self.path().map(PathBuf::as_path)
+    }
+}
+
+/// A change cursor for one session file: its mtime and size, plus those of a
+/// `SQLite` write-ahead log beside it (`<file>-wal`), where new rows land
+/// before the database file itself changes. Empty when the file is gone.
+#[must_use]
+pub fn file_cursor(path: &Path) -> String {
+    let main = claude_code::file_fingerprint(path);
+    if main.is_empty() {
+        return main;
+    }
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = claude_code::file_fingerprint(Path::new(&wal));
+    if wal.is_empty() { main } else { format!("{main}+{wal}") }
+}
+
+/// Rediscover one file-backed store, reading only what changed. Each file's
+/// [`file_cursor`] goes to `reuse`; when it returns a session (the caller's
+/// copy from a previous pass, for that unchanged cursor) the file is not
+/// read. Everything else is read as [`discover`] would. Returns each session
+/// with its cursor, or `None` for a harness without incremental listing
+/// (the caller rediscovers it whole).
+///
+/// `root` overrides the store's default root: for Claude Code, a
+/// `projects` directory (another account's `CLAUDE_CONFIG_DIR`).
+#[must_use]
+pub fn discover_incremental(
+    harness: HarnessId,
+    root: Option<&Path>,
+    reuse: &(dyn Fn(&Path, &str) -> Option<Session> + Sync),
+) -> Option<Vec<(Session, String)>> {
+    fn run(
+        harness: HarnessId,
+        files: &[PathBuf],
+        reuse: &(dyn Fn(&Path, &str) -> Option<Session> + Sync),
+        read: &(dyn Fn(&PathBuf) -> Option<crate::Discovered<PathBuf>> + Sync),
+    ) -> Vec<(Session, String)> {
+        crate::harness::filter_map_parallel(files, |path| {
+            let cursor = file_cursor(path);
+            if let Some(known) = reuse(path, &cursor) {
+                return Some((known, cursor));
+            }
+            let d = read(path)?;
+            Some((
+                Session {
+                    harness,
+                    meta: d.meta,
+                    updated_at: file_mtime(&d.reference),
+                    locator: Locator::Path(d.reference),
+                },
+                cursor,
+            ))
+        })
+    }
+
+    let mut out = match harness {
+        HarnessId::ClaudeCode => {
+            let store = match root {
+                Some(r) => Some(claude_code::ClaudeStore::new(r)),
+                None => claude_code::ClaudeStore::default_root(),
+            };
+            let Some(store) = store else { return Some(Vec::new()) };
+            run(harness, &store.list_files(), reuse, &|p| store.discover_file(p))
+        }
+        HarnessId::Codex => {
+            let Some(store) = codex::CodexStore::default_root() else { return Some(Vec::new()) };
+            run(harness, &store.list_files(), reuse, &|p| codex::discover_rollout(p))
+        }
+        #[cfg(feature = "opencode")]
+        HarnessId::Antigravity => {
+            let Some(store) = antigravity::AntigravityStore::default_root() else {
+                return Some(Vec::new());
+            };
+            run(harness, &store.list_files(), reuse, &|p| store.discover_file(p))
+        }
+        _ => return None,
+    };
+    out.sort_by(|a, b| {
+        b.0.meta
+            .timestamp
+            .cmp(&a.0.meta.timestamp)
+            .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+    });
+    Some(out)
+}
+
+/// Every session of one harness from its default store, read whole: the
+/// counterpart of [`discover_incremental`] for stores without it (`OpenCode`'s
+/// database answers its listing in one query).
+#[must_use]
+pub fn discover_store(harness: HarnessId) -> Vec<Session> {
+    let mut out = Vec::new();
+    match harness {
+        #[cfg(feature = "opencode")]
+        HarnessId::OpenCode => {
+            if let Some(store) = opencode::OpenCodeStore::default_db() {
+                out.extend(store.discover().unwrap_or_default().into_iter().map(|d| Session {
+                    harness,
+                    meta: d.meta,
+                    updated_at: None,
+                    locator: Locator::Id(d.reference),
+                }));
+            }
+        }
+        #[cfg(feature = "opencode")]
+        HarnessId::CursorDesktop => {
+            if let Some(store) = cursor_desktop::CursorDesktopStore::default_root() {
+                out.extend(store.discover().unwrap_or_default().into_iter().map(|d| Session {
+                    harness,
+                    meta: d.meta,
+                    updated_at: None,
+                    locator: Locator::Id(d.reference),
+                }));
+            }
+        }
+        #[cfg(feature = "hermes")]
+        HarnessId::Hermes => {
+            if let Some(store) = hermes::HermesStore::default_root() {
+                out.extend(store.discover().unwrap_or_default().into_iter().map(|d| Session {
+                    harness,
+                    meta: d.meta,
+                    updated_at: None,
+                    locator: Locator::Id(d.reference),
+                }));
+            }
+        }
+        _ => {
+            fn scan<S: Store<Ref = PathBuf>>(harness: HarnessId, store: Option<S>, out: &mut Vec<Session>) {
+                let found = store.map_or_else(Vec::new, |s| s.discover().unwrap_or_default());
+                out.extend(found.into_iter().map(|d| Session {
+                    harness,
+                    meta: d.meta,
+                    updated_at: file_mtime(&d.reference),
+                    locator: Locator::Path(d.reference),
+                }));
+            }
+            match harness {
+                HarnessId::ClaudeCode => scan(harness, claude_code::ClaudeStore::default_root(), &mut out),
+                HarnessId::Codex => scan(harness, codex::CodexStore::default_root(), &mut out),
+                HarnessId::Pi => scan(harness, pi::PiStore::default_root(), &mut out),
+                HarnessId::Campfire => scan(harness, campfire::CampfireStore::default_root(), &mut out),
+                HarnessId::Cursor => scan(harness, cursor::CursorStore::default_root(), &mut out),
+                HarnessId::Grok => scan(harness, grok::GrokStore::default_root(), &mut out),
+                HarnessId::GrokBot => scan(harness, grok_bot::GrokBotStore::default_root(), &mut out),
+                HarnessId::Fx => scan(harness, fx::FxStore::default_root(), &mut out),
+                HarnessId::Amp => scan(harness, amp::AmpStore::default_root(), &mut out),
+                HarnessId::Antigravity => scan(harness, antigravity::AntigravityStore::default_root(), &mut out),
+                HarnessId::Cowork => scan(harness, cowork::CoworkStore::default_root(), &mut out),
+                _ => {}
+            }
+        }
+    }
+    sort_newest_first(&mut out);
+    out
+}
+
 /// Newest start time first. Copies of one session (Claude Code writes a
 /// second store when a session is resumed from another cwd) share a start
 /// time, so ties go to the most recently modified file: the first copy of an

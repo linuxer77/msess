@@ -74,8 +74,9 @@ h2{font:520 11px var(--mono);letter-spacing:1.25px;text-transform:uppercase;colo
 .actions{display:flex;justify-content:end;gap:8px;margin-top:24px}
 .error,.sheet p.error{color:var(--red)}
 .empty{height:100%;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;color:var(--g6)}
-.empty strong{font-size:24px;color:white;letter-spacing:-1px}
+.empty .logo{width:220px;height:auto;margin-bottom:6px}
 #ghost{position:fixed;top:-80px;left:0;background:white;color:black;max-width:260px;display:flex;align-items:center;gap:8px;padding:9px 12px;font-weight:600}
 .notices{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);display:grid;gap:6px;z-index:9}
 .notices button{background:var(--g2);border:1px solid var(--g4);justify-content:space-between;gap:24px;text-align:left;white-space:pre-wrap;overflow-wrap:anywhere;height:auto;padding:10px 14px}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+input[type=checkbox]{accent-color:white;width:14px;height:14px;flex:none;margin:0;cursor:pointer}

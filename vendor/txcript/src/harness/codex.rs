@@ -925,6 +925,21 @@ pub struct CodexStore {
 }
 
 impl CodexStore {
+    /// Every rollout under the sessions root and the archived directory,
+    /// unread. A missing root contributes nothing.
+    pub(crate) fn list_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        if self.sessions_dir.is_dir() {
+            collect_rollouts(&self.sessions_dir, &mut files);
+        }
+        if let Some(archived) = self.archived_sessions_dir.as_deref()
+            && archived.is_dir()
+        {
+            collect_rollouts(archived, &mut files);
+        }
+        files
+    }
+
     pub fn new(sessions_dir: impl Into<PathBuf>) -> Self {
         Self {
             sessions_dir: sessions_dir.into(),
@@ -962,56 +977,8 @@ impl Store for CodexStore {
     type Ref = PathBuf;
 
     fn discover(&self) -> Result<Vec<Discovered<PathBuf>>> {
-        let mut files = Vec::new();
-        if self.sessions_dir.is_dir() {
-            collect_rollouts(&self.sessions_dir, &mut files);
-        }
-        // A missing sessions root or archived directory means no sessions
-        // there, not an error; `files` is simply left short.
-        if let Some(archived) = self.archived_sessions_dir.as_deref()
-            && archived.is_dir()
-        {
-            collect_rollouts(archived, &mut files);
-        }
-        Ok(super::filter_map_parallel(&files, |path| {
-            // A rollout that fails to read, or lacks a session_meta with
-            // an id, is not a resumable session. Only session_meta lines
-            // are parsed — message payloads are skipped whole — and the
-            // read stops at the first session_meta carrying the id, which
-            // is line one of a well-formed rollout. Reading the rest would
-            // mean pulling every byte of every rollout on the machine
-            // through a JSON probe to learn nothing more.
-            let has_id = |l: &Line| l.payload.get("id").and_then(Value::as_str).is_some();
-            let rollout = open_rollout(path).ok()?;
-            let mut first: Option<Line> = None;
-            let mut found_id = false;
-            for line in rollout.lines().map_while(io::Result::ok) {
-                if line.trim().is_empty() || !is_session_meta(&line) {
-                    continue;
-                }
-                let Ok(parsed) = serde_json::from_str::<Line>(&line) else {
-                    continue;
-                };
-                found_id = has_id(&parsed);
-                if first.is_none() {
-                    first = Some(parsed);
-                }
-                if found_id {
-                    break;
-                }
-            }
-            let first = first?;
-            found_id.then(|| {
-                let mut meta = meta_from_lines(std::slice::from_ref(&first));
-                if meta.id.is_empty() {
-                    meta.id = file_id(path);
-                }
-                Discovered {
-                    meta,
-                    reference: path.clone(),
-                }
-            })
-        }))
+        let files = self.list_files();
+        Ok(super::filter_map_parallel(&files, |path| discover_rollout(path)))
     }
 
     fn load(&self, reference: &PathBuf) -> Result<Transcript<Codex>> {
@@ -1190,6 +1157,48 @@ fn lineage_from_session_meta(payload: &Value) -> Option<Lineage> {
         .map(|parent| Lineage {
             parent: parent.to_string(),
             relation: Relation::Fork,
+        })
+}
+
+/// [`Store::discover`]'s metadata for one rollout: `None` when it fails to
+/// read or carries no `session_meta` with an id.
+pub(crate) fn discover_rollout(path: &PathBuf) -> Option<Discovered<PathBuf>> {
+        // A rollout that fails to read, or lacks a session_meta with
+        // an id, is not a resumable session. Only session_meta lines
+        // are parsed — message payloads are skipped whole — and the
+        // read stops at the first session_meta carrying the id, which
+        // is line one of a well-formed rollout. Reading the rest would
+        // mean pulling every byte of every rollout on the machine
+        // through a JSON probe to learn nothing more.
+        let has_id = |l: &Line| l.payload.get("id").and_then(Value::as_str).is_some();
+        let rollout = open_rollout(path).ok()?;
+        let mut first: Option<Line> = None;
+        let mut found_id = false;
+        for line in rollout.lines().map_while(io::Result::ok) {
+            if line.trim().is_empty() || !is_session_meta(&line) {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<Line>(&line) else {
+                continue;
+            };
+            found_id = has_id(&parsed);
+            if first.is_none() {
+                first = Some(parsed);
+            }
+            if found_id {
+                break;
+            }
+        }
+        let first = first?;
+        found_id.then(|| {
+            let mut meta = meta_from_lines(std::slice::from_ref(&first));
+            if meta.id.is_empty() {
+                meta.id = file_id(path);
+            }
+            Discovered {
+                meta,
+                reference: path.clone(),
+            }
         })
 }
 
