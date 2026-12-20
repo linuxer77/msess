@@ -29,7 +29,11 @@ impl AppState {
     async fn lib(&self) -> CmdResult<Shared> {
         self.library
             .get_or_try_init(|| async {
-                tauri::async_runtime::spawn_blocking(|| Arc::new(RwLock::new(Library::scan())))
+                tauri::async_runtime::spawn_blocking(|| {
+                    let lib = Library::scan();
+                    msess_core::release_memory();
+                    Arc::new(RwLock::new(lib))
+                })
                     .await
                     .map_err(|e| Error::Internal(e.to_string()))
             })
@@ -105,6 +109,7 @@ fn spawn_title_job(handle: AppHandle, lib: Shared) {
             cache.retain_keys(&l.keys());
         }
         let _ = cache.save(&path);
+        msess_core::release_memory();
     });
 }
 
@@ -196,7 +201,12 @@ async fn block_full(state: State<'_, AppState>, key: String, message: usize, blo
 
 #[tauri::command]
 async fn search_content(state: State<'_, AppState>, pattern: String, limit: usize) -> CmdResult<Vec<ContentHit>> {
-    read(&state, move |l| Ok(l.search_content(&pattern, limit, 400))).await
+    read(&state, move |l| {
+        let hits = l.search_content(&pattern, limit, 400);
+        msess_core::release_memory();
+        Ok(hits)
+    })
+    .await
 }
 
 #[tauri::command]

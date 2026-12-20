@@ -12,6 +12,9 @@ chrono.workspace = true
 thiserror.workspace = true
 uuid = { version = "1", features = ["v4", "v7"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 txcript.workspace = true
 uuid = { version = "1", features = ["v4"] }

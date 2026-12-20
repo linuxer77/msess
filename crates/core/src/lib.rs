@@ -20,3 +20,16 @@ pub use error::{Error, Result};
 pub use library::Library;
 pub use model::*;
 pub use txcript::local::resume_command;
+
+/// Hand freed heap memory back to the OS. glibc keeps freed pages after a
+/// burst of parsing (the startup scan, the title job, a full-text search),
+/// which would otherwise sit in the app's RSS for its whole lifetime.
+/// No-op outside glibc Linux.
+pub fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[allow(unsafe_code)]
+    // SAFETY: malloc_trim only returns unused pages; no Rust invariants involved.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
