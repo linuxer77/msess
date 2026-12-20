@@ -356,18 +356,6 @@ impl FitOptions {
 }
 
 /// What a copy would carry, before it is written.
-/// The model a target agent will answer a moved session with, when msess
-/// can tell (today: OpenCode's current model).
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TargetModel {
-    pub provider: String,
-    pub model: String,
-    /// A free-tier model. Free tiers refuse long requests, and the agent
-    /// resends the whole moved history with every message.
-    pub free: bool,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferEstimate {

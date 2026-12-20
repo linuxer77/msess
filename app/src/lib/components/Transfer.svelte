@@ -83,7 +83,7 @@
   {:else}
     <p class="error"><TriangleAlert size={14}/> {s.agent==='opencode'?'Archives':'Removes'} the entire original session in {lib.name(s.agent)}.{lib.selection?' Only the selected messages will carry over.':''}</p>
   {/if}
-  <History key={s.key} range={lib.selection} target={target.id} bind:fit/>
+  <History key={s.key} range={lib.selection} bind:fit/>
   {#if !target.installed}<p>{target.name} CLI is not installed. Install it before opening the session.</p>{/if}
   {#if count&&count>=500}<p>Long session. Transfer may take a while.</p>{/if}
   <div class="actions">

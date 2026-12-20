@@ -243,8 +243,6 @@ function respond(cmd: string, args: Record<string, unknown>) {
       }
       return s;
     }
-    case 'target_model':
-      return String(args.target).startsWith('opencode') ? { provider: 'opencode', model: 'big-pickle-free', free: true } : null;
     case 'estimate_transfer': {
       const r = lookup(String(args.key)), f = args.fit as FitOptions;
       const [start, end] = (args.range as [number, number] | null) ?? [0, r.count];

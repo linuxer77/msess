@@ -9,7 +9,6 @@ import type {
   AnnotationPatch,
   ContentHit,
   FitOptions,
-  TargetModel,
   TransferEstimate,
   DeleteRequest,
   DeleteResult,
@@ -67,8 +66,6 @@ export const api = {
   /** What moving `key` (optionally a message range) with `fit` would carry. Parses the session (~0.1–1 s for long ones, cached after): debounce. */
   estimateTransfer: (key: string, range: [number, number] | null, fit: FitOptions) =>
     call<TransferEstimate>("estimate_transfer", { key, range, fit }),
-  /** The model `target` continues with, when known (OpenCode), to warn about free tiers. */
-  targetModel: (target: string) => call<TargetModel | null>("target_model", { target }),
   /** Pin, tag, note, or rename a session (msess's own data). Returns the updated row. */
   annotate: (key: string, patch: AnnotationPatch) => call<SessionSummary>("annotate", { key, patch }),
   /** Tags in use, most used first. */

@@ -325,9 +325,80 @@ fn parse_tool(part: &Value) -> Option<(Block, Option<Block>)> {
 
 // ── codec: from_common ─────────────────────────────────────────────────
 
+/// An identifier in `OpenCode`'s own shape: `<prefix>_`, 12 hex digits of
+/// `ms * 0x1000 + n` (bit-inverted when `descending`, as for sessions, so
+/// newer ones sort first), then 14 random base62 characters. `OpenCode`
+/// orders messages by id, and its free-tier gateway receives the session id
+/// in request headers and refuses ids of another shape.
+#[must_use]
+pub fn native_id(prefix: &str, ms: i64, n: u64, descending: bool) -> String {
+    const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let o = u64::try_from(ms.max(0)).unwrap_or(0).wrapping_mul(0x1000).wrapping_add(n);
+    let time = if descending { !o } else { o } & 0xffff_ffff_ffff;
+    let random = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()];
+    let tail: String = random[0][..7].iter().chain(&random[1][..7]).map(|b| BASE62[usize::from(*b) % 62] as char).collect();
+    format!("{prefix}_{time:012x}{tail}")
+}
+
+/// A new session id as `OpenCode` makes them.
+#[must_use]
+pub fn new_session_id() -> String {
+    native_id("ses", Utc::now().timestamp_millis(), 1, true)
+}
+
+/// Ascending message and part ids in message-time order; `n` counts ids
+/// within one millisecond, as `OpenCode`'s generator does.
+#[derive(Default)]
+struct AscendingIds {
+    ms: i64,
+    n: u64,
+}
+
+impl AscendingIds {
+    fn next(&mut self, prefix: &str, ms: i64) -> String {
+        if ms > self.ms {
+            self.ms = ms;
+            self.n = 0;
+        }
+        self.n += 1;
+        if self.n >= 0x1000 {
+            self.ms += 1;
+            self.n = 1;
+        }
+        native_id(prefix, self.ms, self.n, false)
+    }
+}
+
+/// Replace the stable placeholder ids with `OpenCode`-shaped ones, keeping
+/// each assistant message's `parentID` pointing at its user message.
+fn native_ids(records: &mut [MessageRecord], fallback_ms: i64) {
+    let mut ids = AscendingIds::default();
+    let mut renamed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for record in records {
+        let ms = record.info.pointer("/time/created").and_then(Value::as_i64).unwrap_or(fallback_ms);
+        let id = ids.next("msg", ms);
+        if let Some(old) = record.info.get("id").and_then(Value::as_str) {
+            renamed.insert(old.to_string(), id.clone());
+        }
+        if let Some(info) = record.info.as_object_mut() {
+            info.insert("id".into(), json!(id));
+            let parent = info.get("parentID").and_then(Value::as_str).and_then(|p| renamed.get(p)).cloned();
+            if let Some(parent) = parent {
+                info.insert("parentID".into(), json!(parent));
+            }
+        }
+        for part in &mut record.parts {
+            if let Some(part) = part.as_object_mut() {
+                part.insert("id".into(), json!(ids.next("prt", ms)));
+                part.insert("messageID".into(), json!(id));
+            }
+        }
+    }
+}
+
 fn format_session_id(id: &str) -> String {
     if id.is_empty() {
-        format!("ses_{}", Uuid::new_v4().simple())
+        new_session_id()
     } else if id.starts_with("ses") {
         id.to_string()
     } else {
@@ -472,6 +543,7 @@ fn build_export(meta: &Meta, messages: &[Message]) -> Export {
         }
         idx += 1;
     }
+    native_ids(&mut out, now);
 
     Export {
         info: json!({

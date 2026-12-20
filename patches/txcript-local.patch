@@ -1,7 +1,7 @@
 diff --git aa/src/harness/antigravity.rs bb/src/harness/antigravity.rs
 index 674a150..8b9d597 100644
 --- aa/src/harness/antigravity.rs
-+++ bb/src/harness/antigravity.rs	
++++ bb/src/harness/antigravity.rs
 @@ -1765,6 +1765,30 @@ impl AntigravityStore {
          self.root.join("conversations")
      }
@@ -64,7 +64,7 @@ index 674a150..8b9d597 100644
 diff --git aa/src/harness/claude_code.rs bb/src/harness/claude_code.rs
 index 05ace03..984cdc4 100644
 --- aa/src/harness/claude_code.rs
-+++ bb/src/harness/claude_code.rs	
++++ bb/src/harness/claude_code.rs
 @@ -487,6 +487,40 @@ impl ClaudeStore {
              .or_else(|| dirs_home().map(|h| Self::new(h.join(".claude").join("projects"))))
      }
@@ -151,7 +151,7 @@ index 05ace03..984cdc4 100644
 diff --git aa/src/harness/codex.rs bb/src/harness/codex.rs
 index 18c584f..dcede63 100644
 --- aa/src/harness/codex.rs
-+++ bb/src/harness/codex.rs	
++++ bb/src/harness/codex.rs
 @@ -925,6 +925,21 @@ pub struct CodexStore {
  }
  
@@ -283,10 +283,100 @@ index 18c584f..dcede63 100644
      // An unreadable directory contributes no rollouts.
      if let Ok(entries) = fs::read_dir(dir) {
 diff --git aa/src/harness/opencode.rs bb/src/harness/opencode.rs
-index 75e16fd..59114e3 100644
+index 75e16fd..cc60f74 100644
 --- aa/src/harness/opencode.rs
-+++ bb/src/harness/opencode.rs	
-@@ -888,6 +888,263 @@ fn det_hex(session: &str, i: usize, j: usize) -> String {
++++ bb/src/harness/opencode.rs
+@@ -325,9 +325,80 @@ fn parse_tool(part: &Value) -> Option<(Block, Option<Block>)> {
+ 
+ // ── codec: from_common ─────────────────────────────────────────────────
+ 
++/// An identifier in `OpenCode`'s own shape: `<prefix>_`, 12 hex digits of
++/// `ms * 0x1000 + n` (bit-inverted when `descending`, as for sessions, so
++/// newer ones sort first), then 14 random base62 characters. `OpenCode`
++/// orders messages by id, and its free-tier gateway receives the session id
++/// in request headers and refuses ids of another shape.
++#[must_use]
++pub fn native_id(prefix: &str, ms: i64, n: u64, descending: bool) -> String {
++    const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
++    let o = u64::try_from(ms.max(0)).unwrap_or(0).wrapping_mul(0x1000).wrapping_add(n);
++    let time = if descending { !o } else { o } & 0xffff_ffff_ffff;
++    let random = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()];
++    let tail: String = random[0][..7].iter().chain(&random[1][..7]).map(|b| BASE62[usize::from(*b) % 62] as char).collect();
++    format!("{prefix}_{time:012x}{tail}")
++}
++
++/// A new session id as `OpenCode` makes them.
++#[must_use]
++pub fn new_session_id() -> String {
++    native_id("ses", Utc::now().timestamp_millis(), 1, true)
++}
++
++/// Ascending message and part ids in message-time order; `n` counts ids
++/// within one millisecond, as `OpenCode`'s generator does.
++#[derive(Default)]
++struct AscendingIds {
++    ms: i64,
++    n: u64,
++}
++
++impl AscendingIds {
++    fn next(&mut self, prefix: &str, ms: i64) -> String {
++        if ms > self.ms {
++            self.ms = ms;
++            self.n = 0;
++        }
++        self.n += 1;
++        if self.n >= 0x1000 {
++            self.ms += 1;
++            self.n = 1;
++        }
++        native_id(prefix, self.ms, self.n, false)
++    }
++}
++
++/// Replace the stable placeholder ids with `OpenCode`-shaped ones, keeping
++/// each assistant message's `parentID` pointing at its user message.
++fn native_ids(records: &mut [MessageRecord], fallback_ms: i64) {
++    let mut ids = AscendingIds::default();
++    let mut renamed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
++    for record in records {
++        let ms = record.info.pointer("/time/created").and_then(Value::as_i64).unwrap_or(fallback_ms);
++        let id = ids.next("msg", ms);
++        if let Some(old) = record.info.get("id").and_then(Value::as_str) {
++            renamed.insert(old.to_string(), id.clone());
++        }
++        if let Some(info) = record.info.as_object_mut() {
++            info.insert("id".into(), json!(id));
++            let parent = info.get("parentID").and_then(Value::as_str).and_then(|p| renamed.get(p)).cloned();
++            if let Some(parent) = parent {
++                info.insert("parentID".into(), json!(parent));
++            }
++        }
++        for part in &mut record.parts {
++            if let Some(part) = part.as_object_mut() {
++                part.insert("id".into(), json!(ids.next("prt", ms)));
++                part.insert("messageID".into(), json!(id));
++            }
++        }
++    }
++}
++
+ fn format_session_id(id: &str) -> String {
+     if id.is_empty() {
+-        format!("ses_{}", Uuid::new_v4().simple())
++        new_session_id()
+     } else if id.starts_with("ses") {
+         id.to_string()
+     } else {
+@@ -472,6 +543,7 @@ fn build_export(meta: &Meta, messages: &[Message]) -> Export {
+         }
+         idx += 1;
+     }
++    native_ids(&mut out, now);
+ 
+     Export {
+         info: json!({
+@@ -888,6 +960,263 @@ fn det_hex(session: &str, i: usize, j: usize) -> String {
          .to_string()
  }
  
@@ -550,7 +640,7 @@ index 75e16fd..59114e3 100644
  // ── store (SQLite) ─────────────────────────────────────────────────────
  
  #[cfg(feature = "opencode")]
-@@ -949,6 +1206,22 @@ mod store {
+@@ -949,6 +1278,22 @@ mod store {
              Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                  .map_err(sqlite_err)
          }
@@ -573,7 +663,7 @@ index 75e16fd..59114e3 100644
      }
  
      impl Store for OpenCodeStore {
-@@ -959,10 +1232,11 @@ mod store {
+@@ -959,10 +1304,11 @@ mod store {
              if self.db_path.is_file() {
                  let conn = self.open()?;
                  let mut stmt = conn
@@ -588,7 +678,7 @@ index 75e16fd..59114e3 100644
                      .map_err(sqlite_err)?;
                  let rows = stmt
                      .query_map([], |row| {
-@@ -1009,7 +1283,28 @@ mod store {
+@@ -1009,7 +1355,28 @@ mod store {
          fn load(&self, reference: &String) -> Result<Transcript<OpenCode>> {
              let conn = self.open()?;
  
@@ -618,7 +708,7 @@ index 75e16fd..59114e3 100644
  
              let mut msg_stmt = conn
                  .prepare(
-@@ -1072,7 +1367,17 @@ mod store {
+@@ -1072,7 +1439,17 @@ mod store {
              use std::io::Write;
              use std::process::{Command, Stdio};
  
@@ -637,7 +727,7 @@ index 75e16fd..59114e3 100644
              // A randomized name plus `create_new` keeps the staging file off
              // any predictable, pre-plantable path (and never follows a
              // symlink); 0600 keeps the exported transcript private in a
-@@ -1090,17 +1395,40 @@ mod store {
+@@ -1090,17 +1467,40 @@ mod store {
              file.write_all(export.as_bytes())?;
              drop(file);
  
@@ -689,7 +779,7 @@ index 75e16fd..59114e3 100644
              if output.status.success() {
                  let _ = std::fs::remove_file(&tmp);
                  let stdout = String::from_utf8_lossy(&output.stdout);
-@@ -1132,8 +1460,11 @@ mod store {
+@@ -1132,8 +1532,11 @@ mod store {
              let now = chrono::Utc::now().timestamp_millis();
              let updated = conn
                  .execute(
@@ -703,7 +793,7 @@ index 75e16fd..59114e3 100644
                      rusqlite::params![now, reference],
                  )
                  .map_err(sqlite_err)?;
-@@ -1150,11 +1481,12 @@ mod store {
+@@ -1150,11 +1553,12 @@ mod store {
          fn fingerprints(&self, refs: &[String]) -> Result<HashMap<String, String>> {
              if self.db_path.is_file() {
                  let conn = self.open()?;
@@ -721,7 +811,7 @@ index 75e16fd..59114e3 100644
                  let rows = stmt
                      .query_map([], |r| {
                          Ok((
-@@ -1177,13 +1509,13 @@ mod store {
+@@ -1177,13 +1581,13 @@ mod store {
          }
      }
  
@@ -742,7 +832,7 @@ index 75e16fd..59114e3 100644
 diff --git aa/src/local.rs bb/src/local.rs
 index 916a4fa..fae2335 100644
 --- aa/src/local.rs
-+++ bb/src/local.rs	
++++ bb/src/local.rs
 @@ -197,11 +197,250 @@ pub fn discover_with(mut on_store: impl FnMut(HarnessId, usize)) -> Vec<Session>
      out
  }
@@ -997,7 +1087,7 @@ index 916a4fa..fae2335 100644
 diff --git aa/src/search.rs bb/src/search.rs
 index eaa7200..60625e0 100644
 --- aa/src/search.rs
-+++ bb/src/search.rs	
++++ bb/src/search.rs
 @@ -354,6 +354,14 @@ impl Extracted {
      }
  

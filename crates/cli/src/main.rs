@@ -165,11 +165,6 @@ fn print<T: serde::Serialize>(json: bool, value: &T, text: impl FnOnce(&T)) {
     }
 }
 
-/// Above this many tokens a moved session is likely refused by free-tier
-/// models (OpenCode's free models answered a 17k-token request and refused
-/// a ~100k one).
-const FREE_TIER_TOKENS: u64 = 25_000;
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -275,16 +270,6 @@ fn run(cli: Cli) -> msess_core::Result<()> {
             }
             if images.is_some() {
                 fit.images = images;
-            }
-            let free = msess_core::agents::target_model(&to).filter(|m| m.free);
-            if let Some(m) = &free {
-                let e = lib.estimate_transfer(&key, range, &fit)?;
-                if e.tokens > FREE_TIER_TOKENS {
-                    eprintln!(
-                        "warning: {} uses the free model {}/{}. Free tiers refuse requests this long (≈{}k tokens, resent with every message); use --preset lean or pick a paid model in {}.",
-                        to, m.provider, m.model, e.tokens / 1000, to
-                    );
-                }
             }
             if dry_run {
                 let e = lib.estimate_transfer(&key, range, &fit)?;

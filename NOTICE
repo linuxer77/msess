@@ -9,6 +9,8 @@ vendor/txcript with local modifications:
     (OpenCode 2.6+), falling back to the legacy top-level `opencode import`.
     Reads and writes OpenCode 2.6's storage (`session_v2`/`session_message`)
     and its import document (`v2` module), filing imports with `--directory`.
+    Writes session, message and part ids in OpenCode's own shape
+    (`native_id`): its free-tier gateway refuses other session ids.
   - src/harness/claude_code.rs: read Claude Code `ai-title` records as a
     session title fallback.
   - src/local.rs: `discover_claude_code_at` (a second Claude Code account),

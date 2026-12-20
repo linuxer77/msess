@@ -1013,6 +1013,9 @@ fn prepare_copy(common: &mut Transcript<Common>, cross_agent: bool, target: Harn
     common.meta.id = match target {
         // Codex stamps rollouts with v7 UUIDs; match the shape.
         HarnessId::Codex => uuid::Uuid::now_v7().to_string(),
+        // OpenCode's own id shape: its gateway refuses others (free models
+        // answer "free usage limit reached").
+        HarnessId::OpenCode => txcript::harness::opencode::new_session_id(),
         _ => uuid::Uuid::new_v4().to_string(),
     };
     common.meta.timestamp = Utc::now();

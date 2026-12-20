@@ -18,7 +18,7 @@ fn main() {
         if let Some(t) = of.last().cloned() { picks.push((h, t)); }
     }
     for (h, mut t) in picks {
-        t.meta.id = format!("ses_{}", uuid::Uuid::new_v4().simple());
+        t.meta.id = txcript::harness::opencode::new_session_id();
         let n = t.body.len();
         let native = OpenCode::from_common(&t).expect("from_common");
         let doc = v2::document(&native.body);

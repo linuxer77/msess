@@ -227,9 +227,6 @@ export const FIT_PRESETS: Record<'lean' | 'balanced' | 'full', FitOptions> = {
 };
 
 /** What a move would carry, before it's written (estimate_transfer). */
-/** The model a target agent continues with, when msess can tell (OpenCode). */
-export interface TargetModel { provider: string; model: string; free: boolean }
-
 export interface TransferEstimate {
   /** Approximate tokens the target reads on its first request. */
   tokens: number;
