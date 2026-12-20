@@ -895,8 +895,8 @@ impl Library {
             None => (*t).clone(),
         };
         drop(t);
+        prepare_copy(&mut common, self.sessions[i].harness, target);
         let carried = common.body.len();
-        prepare_copy(&mut common, target);
         let cwd = common.meta.cwd.clone();
 
         let root = to.projects_root();
@@ -937,7 +937,34 @@ impl Library {
 /// Give a to-be-written copy its own identity and a usable cwd, as
 /// the library's own continue command does: stores key files by id and shard by date and
 /// cwd, so writing under the source's identity could land on the source.
-fn prepare_copy(common: &mut Transcript<Common>, target: HarnessId) {
+///
+/// Reasoning only survives a copy within the same agent (another account):
+/// providers sign or encrypt it, and the target's API rejects reasoning it
+/// can't verify (Codex's compaction fails with `unsupported_persisted_item_context`;
+/// Claude rejects unsigned thinking blocks). Across agents it is dropped,
+/// along with turns left empty.
+fn prepare_copy(common: &mut Transcript<Common>, source: HarnessId, target: HarnessId) {
+    if source != target {
+        for message in &mut common.body {
+            message.content.retain(|b| !matches!(b, Block::Thinking { .. }));
+        }
+        common.body.retain(|m| !m.content.is_empty());
+    }
+    // A tool call with no result (a session copied while its agent was
+    // mid-call) is rejected by the target's API on the next request.
+    let answered: std::collections::HashSet<String> = common
+        .body
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+            _ => None,
+        })
+        .collect();
+    for message in &mut common.body {
+        message.content.retain(|b| !matches!(b, Block::ToolUse { id, .. } if !answered.contains(id)));
+    }
+    common.body.retain(|m| !m.content.is_empty());
     common.meta.id = match target {
         // Codex stamps rollouts with v7 UUIDs; match the shape.
         HarnessId::Codex => uuid::Uuid::now_v7().to_string(),
