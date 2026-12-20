@@ -1,8 +1,12 @@
-# Builds installers on each OS and attaches them to a draft GitHub Release.
-# Trigger: push a tag like v0.1.0, or run it by hand from the Actions tab.
-#   Linux:   .deb, .rpm, .AppImage
-#   macOS:   .dmg + .app (Apple Silicon and Intel)
-#   Windows: .msi + setup .exe
+# Builds installers on each OS into one GitHub Release, then publishes it.
+# Trigger: push a tag like v0.1.1 (it must match the version in
+# app/src-tauri/tauri.conf.json), or run it by hand from the Actions tab.
+#   Linux:   .deb, .rpm, .AppImage, and a .tar.gz with install.sh
+#   macOS:   .dmg (Apple Silicon and Intel)
+#   Windows: setup .exe and .msi
+# The release is created once as a draft (parallel builds used to race and
+# make two), every build uploads into it, and it is published only when all
+# of them succeeded.
 name: release
 
 on:
@@ -10,10 +14,38 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
+  create:
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.make.outputs.id }}
+      version: ${{ steps.make.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: make
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(jq -r .version app/src-tauri/tauri.conf.json)
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version in tauri.conf.json" >&2; exit 1
+          fi
+          sed "s/__VERSION__/$version/g" .github/release-notes.md > notes.md
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name==\"$tag\") | .id" | head -1)
+          if [[ -z "$id" ]]; then
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" -X POST \
+              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" -f name="msess $version" \
+              -F draft=true -f body="$(cat notes.md)" --jq .id)
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
-    permissions:
-      contents: write
+    needs: create
     strategy:
       fail-fast: false
       matrix:
@@ -63,11 +95,29 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: app
-          tagName: v__VERSION__
-          releaseName: msess v__VERSION__
-          releaseBody: |
-            Installers for Linux, macOS and Windows.
-            macOS and Windows builds are not code-signed yet: on macOS, right-click the app and choose Open the first time; on Windows, choose More info then Run anyway.
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.create.outputs.id }}
           args: ${{ matrix.args }}
+
+      - name: Linux tarball (app + CLI + install.sh)
+        if: startsWith(matrix.platform, 'ubuntu')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.create.outputs.version }}
+        run: |
+          cargo build --release -p msess-cli
+          dir="msess-$VERSION-linux-x86_64"
+          mkdir -p "$dir/icons"
+          cp target/release/msess-app target/release/msess "$dir/"
+          cp app/src-tauri/icons/32x32.png app/src-tauri/icons/128x128.png app/src-tauri/icons/128x128@2x.png "$dir/icons/"
+          cp scripts/install-linux.sh "$dir/install.sh"
+          cp NOTICE "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+          gh release upload "v$VERSION" "$dir.tar.gz" --clobber
+
+  publish:
+    needs: [create, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api "repos/$GITHUB_REPOSITORY/releases/${{ needs.create.outputs.id }}" -X PATCH -F draft=false -f make_latest=true

@@ -8,6 +8,29 @@ usage limit? Drag it onto Codex and keep going with the full history.
 
 Everything stays on your machine.
 
+## Install
+
+**Download msess from the [latest release](https://github.com/linuxer77/msess/releases/latest).** That's the recommended way: ready-made installers, no build tools needed.
+
+| Your system | File | How |
+|---|---|---|
+| Windows 10/11 | `…_x64-setup.exe` (or `.msi`) | Run it. |
+| macOS, Apple Silicon | `…_aarch64.dmg` | Open, drag msess into Applications. |
+| macOS, Intel | `…_x64.dmg` | Open, drag msess into Applications. |
+| Ubuntu / Debian | `…_amd64.deb` | `sudo apt install ./msess_*_amd64.deb` |
+| Fedora / openSUSE | `…x86_64.rpm` | `sudo dnf install ./msess-*.x86_64.rpm` |
+| Any Linux, no root | `…-linux-x86_64.tar.gz` | Extract, then `./install.sh` (adds the app to your launcher and `msess` to `~/.local/bin`; `./install.sh --uninstall` removes it). |
+| Any Linux, portable | `…_amd64.AppImage` | `chmod +x`, then run it. |
+
+### What you need first
+
+- **The agents themselves.** msess reads the sessions they already saved on your machine, and "Open" starts the agent in a terminal, so install whichever of Claude Code, Codex, OpenCode, Antigravity and so on you use. Moving a session *into* OpenCode needs the `opencode` command on your PATH.
+- **Windows:** nothing else. The WebView2 runtime ships with Windows 10/11, and the installer adds it if it's missing.
+- **macOS:** macOS 10.13 or newer. The app isn't code-signed yet, so the first time, right-click msess in Applications → **Open** → **Open** (or `xattr -dr com.apple.quarantine /Applications/msess.app`).
+- **Linux:** the `.deb` and `.rpm` pull in their dependencies. The `.tar.gz` needs WebKitGTK 4.1 installed: `sudo apt install libwebkit2gtk-4.1-0` (Debian/Ubuntu), `sudo dnf install webkit2gtk4.1` (Fedora), `sudo pacman -S webkit2gtk-4.1` (Arch). The AppImage bundles it.
+
+Building from source is only needed for development; see [Build](#build).
+
 ## Supported agents
 
 | Agent | Browse and search | Move sessions into it |
@@ -37,6 +60,8 @@ vendor/       session-format library, with small local patches (see NOTICE)
 
 ## Build
 
+For development. To just use msess, [download a release](#install) instead.
+
 Needs Rust 1.96+, Node 20+, and the Tauri prerequisites for your OS
 (https://tauri.app/start/prerequisites/; on Linux: webkit2gtk-4.1).
 
@@ -45,6 +70,8 @@ cd app && npm install
 npm run tauri dev       # run the desktop app
 npm run tauri build     # installers for this OS
 npm run dev             # UI only, in a browser, with mock data
+
+./scripts/install-linux.sh                 # Linux: build and install for your user
 
 cargo run --release -p msess-cli -- list   # the CLI
 ```

@@ -5,9 +5,19 @@
 #   scripts/install-linux.sh              build (release) and install
 #   scripts/install-linux.sh --no-build   install what's already built
 #   scripts/install-linux.sh --uninstall  remove everything this installed
+#
+# The release tarball ships this script as install.sh next to the binaries;
+# there it installs those binaries and never builds.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -x "$HERE/msess-app" ]]; then
+  PACKAGED=1   # extracted release tarball
+  ROOT="$HERE"
+else
+  PACKAGED=0   # source checkout
+  ROOT="$(cd "$HERE/.." && pwd)"
+fi
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 APPS_DIR="$DATA_DIR/applications"
@@ -27,21 +37,23 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   exit 0
 fi
 
-if [[ "${1:-}" != "--no-build" ]]; then
+if [[ $PACKAGED == 0 && "${1:-}" != "--no-build" ]]; then
   echo "building the desktop app (release)…"
   (cd "$ROOT/app" && npm install --no-fund --no-audit && npx tauri build --no-bundle)
   echo "building the CLI (release)…"
   (cd "$ROOT" && cargo build --release -p msess-cli)
 fi
 
-APP_BIN="$ROOT/target/release/msess-app"
-CLI_BIN="$ROOT/target/release/msess"
+if [[ $PACKAGED == 1 ]]; then
+  APP_BIN="$ROOT/msess-app"; CLI_BIN="$ROOT/msess"; ICONS="$ROOT/icons"
+else
+  APP_BIN="$ROOT/target/release/msess-app"; CLI_BIN="$ROOT/target/release/msess"; ICONS="$ROOT/app/src-tauri/icons"
+fi
 [[ -x "$APP_BIN" ]] || { echo "missing $APP_BIN — run without --no-build" >&2; exit 1; }
 
 install -Dm755 "$APP_BIN" "$BIN_DIR/msess-app"
 [[ -x "$CLI_BIN" ]] && install -Dm755 "$CLI_BIN" "$BIN_DIR/msess"
 
-ICONS="$ROOT/app/src-tauri/icons"
 install -Dm644 "$ICONS/32x32.png" "$ICONS_DIR/32x32/apps/msess.png"
 install -Dm644 "$ICONS/128x128.png" "$ICONS_DIR/128x128/apps/msess.png"
 install -Dm644 "$ICONS/128x128@2x.png" "$ICONS_DIR/256x256/apps/msess.png"

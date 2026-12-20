@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "msess-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "msess-core",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "msess-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "msess-core",
@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "msess-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "libc",
