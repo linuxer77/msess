@@ -1,0 +1,95 @@
+diff --git a/src/harness/claude_code.rs b/src/harness/claude_code.rs
+index 05ace03..f1baddf 100644
+--- a/src/harness/claude_code.rs
++++ b/src/harness/claude_code.rs
+@@ -1380,6 +1380,7 @@ pub(crate) fn meta_from_records(records: &[Record]) -> Meta {
+     };
+     let mut summary: Option<String> = None;
+     let mut custom_title: Option<String> = None;
++    let mut ai_title: Option<String> = None;
+     let mut earliest: Option<DateTime<Utc>> = None;
+ 
+     for record in records {
+@@ -1416,6 +1417,13 @@ pub(crate) fn meta_from_records(records: &[Record]) -> Meta {
+                 Some("agent-name") if custom_title.is_none() => {
+                     custom_title = v.get("agentName").and_then(Value::as_str).map(String::from);
+                 }
++                // Claude Code's auto-generated title; the latest one wins and
++                // a user-set custom title or a summary still takes precedence.
++                Some("ai-title") => {
++                    if let Some(t) = v.get("aiTitle").and_then(Value::as_str) {
++                        ai_title = Some(t.to_string());
++                    }
++                }
+                 // Other line types carry no session metadata.
+                 _ => {}
+             },
+@@ -1425,7 +1433,7 @@ pub(crate) fn meta_from_records(records: &[Record]) -> Meta {
+     if let Some(ts) = earliest {
+         meta.timestamp = ts;
+     }
+-    meta.title = custom_title.or(summary);
++    meta.title = custom_title.or(summary).or(ai_title);
+     meta
+ }
+ 
+@@ -1552,7 +1560,9 @@ fn scan_line(line: &str) -> Option<Record> {
+         Some("summary") => serde_json::from_str::<SummaryLine>(line)
+             .ok()
+             .map(Record::Summary),
+-        Some("custom-title" | "agent-name") => serde_json::from_str(line).ok().map(Record::Other),
++        Some("custom-title" | "agent-name" | "ai-title") => {
++            serde_json::from_str(line).ok().map(Record::Other)
++        }
+         // No other line type carries session metadata.
+         Some(_) | None => None,
+     }
+diff --git a/src/harness/opencode.rs b/src/harness/opencode.rs
+index 75e16fd..71c7d2b 100644
+--- a/src/harness/opencode.rs
++++ b/src/harness/opencode.rs
+@@ -1090,17 +1090,33 @@ mod store {
+             file.write_all(export.as_bytes())?;
+             drop(file);
+ 
+-            let output = Command::new("opencode")
+-                .arg("import")
+-                .arg(&tmp)
+-                .stdin(Stdio::null())
+-                .stdout(Stdio::piped())
+-                .stderr(Stdio::piped())
+-                .output()
+-                .map_err(|e| Error::Unconvertible {
+-                    harness: "opencode",
+-                    detail: format!("running `opencode import`: {e} (is OpenCode on PATH?)"),
+-                })?;
++            // OpenCode 2.6+ moved the importer under `session import`; older
++            // builds only know the top-level `import`. Try the new spelling
++            // first and fall back when this build doesn't recognize it.
++            let run = |args: &[&str]| {
++                Command::new("opencode")
++                    .args(args)
++                    .arg(&tmp)
++                    .stdin(Stdio::null())
++                    .stdout(Stdio::piped())
++                    .stderr(Stdio::piped())
++                    .output()
++                    .map_err(|e| Error::Unconvertible {
++                        harness: "opencode",
++                        detail: format!("running `opencode import`: {e} (is OpenCode on PATH?)"),
++                    })
++            };
++            let mut output = run(&["session", "import"])?;
++            if !output.status.success() {
++                let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
++                let unknown = stderr.contains("unknown")
++                    || stderr.contains("unrecognized")
++                    || stderr.contains("not found")
++                    || stderr.contains("usage");
++                if unknown {
++                    output = run(&["import"])?;
++                }
++            }
+             if output.status.success() {
+                 let _ = std::fs::remove_file(&tmp);
+                 let stdout = String::from_utf8_lossy(&output.stdout);

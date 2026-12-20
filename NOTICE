@@ -1,0 +1,12 @@
+msess
+Copyright 2026 the msess authors
+
+This product includes txcript (https://github.com/skillsynchq/txcript),
+licensed under the Apache License, Version 2.0. A copy (upstream commit
+2bf712e) lives in
+vendor/txcript with local modifications:
+  - src/harness/opencode.rs: import through `opencode session import`
+    (OpenCode 2.6+), falling back to the legacy top-level `opencode import`.
+  - src/harness/claude_code.rs: read Claude Code `ai-title` records as a
+    session title fallback.
+  The full diff is in patches/txcript-local.patch.

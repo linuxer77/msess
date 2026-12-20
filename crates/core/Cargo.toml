@@ -1,0 +1,17 @@
+[package]
+name = "msess-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+txcript.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+uuid = { version = "1", features = ["v4", "v7"] }
+
+[dev-dependencies]
+txcript.workspace = true
+uuid = { version = "1", features = ["v4"] }

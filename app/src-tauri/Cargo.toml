@@ -1,0 +1,21 @@
+[package]
+name = "msess-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browse and move AI agent sessions between tools"
+
+[lib]
+name = "msess_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+msess-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["sync"] }

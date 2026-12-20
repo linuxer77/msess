@@ -1,0 +1,162 @@
+// Mirrors crates/core/src/model.rs. Change both together.
+// Dates are ISO-8601 strings (UTC).
+
+/** Stable agent ids. Others may appear (cursor, grok, pi, …). */
+export type AgentId = "claude_code" | "codex" | "opencode" | "antigravity" | (string & {});
+
+export interface AgentInfo {
+  id: AgentId;
+  name: string;
+  /** Sessions can be moved into this agent. */
+  writable: boolean;
+  /** The agent's CLI is on PATH. */
+  installed: boolean;
+  sessionCount: number;
+  /** One of the four headline agents (always shown). */
+  primary: boolean;
+}
+
+export interface ProjectInfo {
+  path: string;
+  name: string;
+  sessionCount: number;
+  agents: AgentId[];
+  lastActive: string | null;
+}
+
+export interface SessionSummary {
+  /** Opaque handle for every other call. Not the agent's own id. */
+  key: string;
+  agent: AgentId;
+  /** The agent's own session id. */
+  id: string;
+  title: string | null;
+  cwd: string | null;
+  /** Last path component of cwd. */
+  project: string | null;
+  gitBranch: string | null;
+  model: string | null;
+  startedAt: string;
+  updatedAt: string | null;
+  location: string;
+  parentId: string | null;
+}
+
+export interface SessionQuery {
+  agent?: AgentId | null;
+  /** Exact cwd. */
+  project?: string | null;
+  /** Matches title, project, id, branch, model. */
+  text?: string | null;
+  offset?: number;
+  /** 0 or omitted = 100. Max 500. */
+  limit?: number;
+}
+
+export interface Page<T> {
+  items: T[];
+  total: number;
+  offset: number;
+}
+
+export interface TokenTotals {
+  input: number;
+  output: number;
+  cacheRead: number;
+}
+
+export interface SessionDetail {
+  summary: SessionSummary;
+  messageCount: number;
+  promptCount: number;
+  toolCallCount: number;
+  tokens: TokenTotals;
+  models: string[];
+  firstAt: string | null;
+  lastAt: string | null;
+  /** Most recent first. */
+  filesTouched: string[];
+}
+
+export interface EditView {
+  old: string;
+  new: string;
+}
+
+/** Long text is cut; `truncated` means blockFull() returns more. */
+export type BlockView =
+  | { kind: "text"; text: string; truncated: boolean }
+  | { kind: "thinking"; text: string; truncated: boolean; redacted: boolean }
+  | {
+      kind: "toolCall";
+      id: string;
+      /** Read, Write, Edit, Bash, /command, mcp__x__y, or an agent-specific name. */
+      name: string;
+      /** One line: file, command, or description. */
+      summary: string;
+      detail: string;
+      truncated: boolean;
+      edits: EditView[];
+    }
+  | { kind: "toolResult"; toolUseId: string; text: string; isError: boolean; truncated: boolean }
+  | { kind: "image"; mediaType: string }
+  | { kind: "artifact"; name: string };
+
+export interface MessageItem {
+  /** Position in the transcript. Use for ranges and blockFull(). */
+  index: number;
+  /** Tool results arrive on "user" messages. */
+  role: "user" | "assistant";
+  timestamp: string;
+  model: string | null;
+  blocks: BlockView[];
+}
+
+export type TransferMode = "copy" | "move";
+
+export interface TransferRequest {
+  key: string;
+  target: AgentId;
+  mode: TransferMode;
+  /** Half-open [start, end) message range; whole session when omitted. */
+  range?: [number, number] | null;
+}
+
+export interface TransferResult {
+  target: AgentId;
+  id: string;
+  /** Key of the new session after the library refresh, if found. */
+  key: string | null;
+  location: string;
+  resumeCommand: string[];
+  cwd: string | null;
+  sourceRemoved: boolean;
+  messagesCarried: number;
+}
+
+export interface HitLine {
+  message: number | null;
+  text: string;
+  /** [start, end) character ranges into text. */
+  highlights: [number, number][];
+}
+
+export interface ContentHit {
+  key: string;
+  agent: AgentId;
+  title: string | null;
+  project: string | null;
+  score: number;
+  lines: HitLine[];
+}
+
+export interface Settings {
+  /** Terminal to open agents in. Empty = auto-detect. */
+  terminal: string;
+  defaultMode: TransferMode;
+}
+
+export interface LibraryStatus {
+  sessions: number;
+  scannedAt: string;
+}

@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/cli", "app/src-tauri"]
+# vendor/txcript is its own workspace; we consume it as a path dependency.
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+msess-core = { path = "crates/core" }
+# Local-only: no live-account features (claude_chat / chatgpt reuse browser
+# logins against private web APIs, which a desktop app should not ship).
+txcript = { path = "vendor/txcript", default-features = false, features = ["opencode", "hermes", "search", "codex_zstd"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"
