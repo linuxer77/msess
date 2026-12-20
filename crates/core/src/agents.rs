@@ -82,3 +82,165 @@ pub fn find_on_path(binary: &str) -> Option<PathBuf> {
         })
     })
 }
+
+// ── sources: an agent, or one account of it ─────────────────────────────
+
+/// Where sessions live and go: an agent, or one account of an agent that
+/// supports several (Claude Code via `CLAUDE_CONFIG_DIR`).
+#[derive(Debug, Clone)]
+pub struct Source {
+    /// `claude_code`, `codex`, … or `claude_code:<account>` for extra accounts.
+    pub id: String,
+    pub harness: HarnessId,
+    /// "Claude Code", or "Claude Code · claude2".
+    pub name: String,
+    /// Account label for non-default accounts (the shell alias, else the dir).
+    pub account: Option<String>,
+    /// The account's config dir, for non-default accounts.
+    pub config_dir: Option<PathBuf>,
+}
+
+impl Source {
+    fn primary(spec: &AgentSpec) -> Self {
+        Self {
+            id: spec.id.as_str().to_string(),
+            harness: spec.id,
+            name: spec.name.to_string(),
+            account: None,
+            config_dir: None,
+        }
+    }
+
+    /// Claude Code projects root for a non-default account.
+    #[must_use]
+    pub fn projects_root(&self) -> Option<PathBuf> {
+        self.config_dir.as_ref().map(|d| d.join("projects"))
+    }
+
+    /// Environment the agent needs to run as this account.
+    #[must_use]
+    pub fn env(&self) -> Vec<(String, String)> {
+        self.config_dir
+            .iter()
+            .map(|d| ("CLAUDE_CONFIG_DIR".to_string(), d.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn spec(&self) -> &'static AgentSpec {
+        spec(self.harness).unwrap_or(&AGENTS[0])
+    }
+}
+
+/// Every source: each agent once, with extra Claude Code accounts right
+/// after the default one.
+#[must_use]
+pub fn sources() -> Vec<Source> {
+    let mut out = Vec::new();
+    for spec in AGENTS {
+        out.push(Source::primary(spec));
+        if spec.id == HarnessId::ClaudeCode {
+            for (dir, label) in extra_claude_accounts() {
+                out.push(Source {
+                    id: format!("claude_code:{label}"),
+                    harness: HarnessId::ClaudeCode,
+                    name: format!("Claude Code · {label}"),
+                    account: Some(label),
+                    config_dir: Some(dir),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn canonical(p: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// The config dir txcript's default Claude store reads.
+fn default_claude_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".claude")))
+}
+
+/// Claude Code config dirs other than the default, with display labels.
+/// Found two ways: `~/.claude*` dirs holding a `projects/` folder, and
+/// `CLAUDE_CONFIG_DIR=…` in shell startup files (whose alias names the
+/// account, e.g. `alias claude2="CLAUDE_CONFIG_DIR=~/.claude-second claude"`).
+#[must_use]
+pub fn extra_claude_accounts() -> Vec<(PathBuf, String)> {
+    let Some(home) = std::env::home_dir() else { return Vec::new() };
+    let default = default_claude_dir().map(|d| canonical(&d));
+    let aliases = claude_aliases(&home);
+
+    let mut dirs: Vec<PathBuf> = aliases.iter().map(|(d, _)| d.clone()).collect();
+    for entry in std::fs::read_dir(&home).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".claude") && entry.path().join("projects").is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let c = canonical(&dir);
+        if Some(&c) == default.as_ref() || seen.contains(&c) || !dir.join("projects").is_dir() {
+            continue;
+        }
+        seen.push(c.clone());
+        let label = aliases
+            .iter()
+            .find(|(d, _)| canonical(d) == c)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_else(|| {
+                dir.file_name()
+                    .map_or_else(|| "claude".into(), |n| n.to_string_lossy().trim_start_matches('.').to_string())
+            });
+        out.push((dir, label));
+    }
+    out
+}
+
+/// `(config dir, alias name)` for each `CLAUDE_CONFIG_DIR=` in shell rc files.
+fn claude_aliases(home: &std::path::Path) -> Vec<(PathBuf, String)> {
+    const FILES: &[&str] =
+        &[".zshrc", ".zprofile", ".bashrc", ".bash_profile", ".bash_aliases", ".profile", ".config/fish/config.fish"];
+    let mut out = Vec::new();
+    for file in FILES {
+        let Ok(text) = std::fs::read_to_string(home.join(file)) else { continue };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            let Some(at) = line.find("CLAUDE_CONFIG_DIR=") else { continue };
+            let value: String = line[at + "CLAUDE_CONFIG_DIR=".len()..]
+                .trim_start_matches(['"', '\''])
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ';')
+                .collect();
+            let expanded = value
+                .replacen("$HOME", &home.to_string_lossy(), 1)
+                .replacen("${HOME}", &home.to_string_lossy(), 1);
+            let expanded = match expanded.strip_prefix("~/") {
+                Some(rest) => home.join(rest).to_string_lossy().into_owned(),
+                None => expanded,
+            };
+            if expanded.is_empty() || expanded.contains('$') {
+                continue;
+            }
+            let alias = line
+                .strip_prefix("alias ")
+                .and_then(|rest| rest.split(['=', ' ']).next())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("claude")
+                .to_string();
+            out.push((PathBuf::from(expanded), alias));
+        }
+    }
+    out
+}

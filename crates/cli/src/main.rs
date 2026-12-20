@@ -112,7 +112,7 @@ fn run(cli: Cli) -> msess_core::Result<()> {
                     if a.installed { "" } else { "  (not installed)" },
                     if a.writable { "" } else { "  (read-only)" }
                 );
-                println!("{:<14} {:<13} {:>5} sessions{flags}", a.id, a.name, a.session_count);
+                println!("{:<22} {:<26} {:>5} sessions{flags}", a.id, a.name, a.session_count);
             }
         }),
         Cmd::Projects => print(json, &lib.projects(), |ps| {
@@ -180,12 +180,13 @@ fn run(cli: Cli) -> msess_core::Result<()> {
                 println!("  resume: {}", launch::shell_line(&r.resume_command));
             });
             if open {
-                launch::open_in_terminal(&result.resume_command, result.cwd.as_deref(), None)?;
+                let (argv, env) = lib.resume_in(&result.target, &result.id)?;
+                launch::open_in_terminal(&argv, result.cwd.as_deref(), &env, None)?;
             }
         }
         Cmd::Open { key } => {
-            let (argv, cwd) = lib.resume_argv(&key)?;
-            let term = launch::open_in_terminal(&argv, cwd.as_deref(), None)?;
+            let (argv, cwd, env) = lib.resume_argv(&key)?;
+            let term = launch::open_in_terminal(&argv, cwd.as_deref(), &env, None)?;
             if !json {
                 println!("opened in {term}");
             }

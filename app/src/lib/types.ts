@@ -5,7 +5,13 @@
 export type AgentId = "claude_code" | "codex" | "opencode" | "antigravity" | (string & {});
 
 export interface AgentInfo {
+  /** Source id: the agent, or `claude_code:<account>` for an extra Claude account. */
   id: AgentId;
+  /** Agent kind — `claude_code` for every Claude account. */
+  harness: string;
+  /** Account label for extra accounts (e.g. "claude2"), else null. */
+  account: string | null;
+  /** e.g. "Claude Code · claude2". */
   name: string;
   /** Sessions can be moved into this agent. */
   writable: boolean;
@@ -27,7 +33,10 @@ export interface ProjectInfo {
 export interface SessionSummary {
   /** Opaque handle for every other call. Not the agent's own id. */
   key: string;
+  /** Source id (see AgentInfo.id). */
   agent: AgentId;
+  harness: string;
+  account: string | null;
   /** The agent's own session id. */
   id: string;
   title: string | null;

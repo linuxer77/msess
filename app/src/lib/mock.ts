@@ -5,16 +5,18 @@ import type {
 
 const agents: AgentInfo[] = [
   ['claude_code', 'Claude Code', true, true],
+  ['claude_code:claude2', 'Claude Code · claude2', true, true],
   ['codex', 'Codex', true, true],
   ['opencode', 'OpenCode', true, true],
   ['antigravity', 'Antigravity', true, false],
   ['cursor', 'Cursor', false, true],
   ['grok', 'Grok', false, false]
 ].map(([id, name, writable, installed], i) => ({
-  id: String(id), name: String(name), writable: !!writable, installed: !!installed,
-  primary: i < 4, sessionCount: 0
+  id: String(id), harness: String(id).split(':')[0], account: String(id).split(':')[1] ?? null,
+  name: String(name), writable: !!writable, installed: !!installed,
+  primary: i < 5, sessionCount: 0
 }));
-const models = ['claude-sonnet-4-6', 'gpt-5.4', 'deepseek-v3.2', 'gemini-3-pro', 'gpt-5.2', 'grok-code-fast-1'];
+const models = ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.3-astra', 'deepseek-v3.2', 'gemini-3-pro', 'gpt-5.2', 'grok-code-fast-1'];
 const projects = [
   ['atlas-api', 'Add retry logic to the API client', 'feat/retry-logic', 'src/http/client.ts'],
   ['orbit-web', 'Refactor the navigation sidebar', 'main', 'src/ui/Sidebar.tsx'],
@@ -67,7 +69,7 @@ function createSummary(i: number, agent: number, time: number): SessionSummary {
   const key = agents[agent].id + ':' + id;
   const prefix = ['', 'Review', 'Plan', 'Write tests for', 'Revisit', 'Investigate', 'Document', 'Benchmark'][Math.floor(i / 17) % 8];
   return {
-    key, agent: agents[agent].id, id, title: i % 21 === 18 ? null : prefix ? prefix + ' ' + project + ' ' + ['changes', 'migration', 'edge cases', 'startup', 'regressions'][i % 5] : title,
+    key, agent: agents[agent].id, harness: agents[agent].harness, account: agents[agent].account, id, title: i % 21 === 18 ? null : prefix ? prefix + ' ' + project + ' ' + ['changes', 'migration', 'edge cases', 'startup', 'regressions'][i % 5] : title,
     project, cwd: project === 'dotfiles' ? '/home/alex/.dotfiles' : '/home/alex/dev/' + project,
     gitBranch: i % 10 === 6 ? null : branch, model: models[agent],
     startedAt: iso(time - (20 + i * 17 % 155) * 60000), updatedAt: iso(time),
@@ -77,8 +79,9 @@ function createSummary(i: number, agent: number, time: number): SessionSummary {
 for (let i = 0; i < 120; i++) {
   const primary =
     [0, 1, 2, 0, 3, 1, 0, 2, 1, 0, 3, 0, 2, 1, 0, 1, 0][i % 17];
-  const a = i === 14 || i === 83 ? 4 : i === 23 || i === 99 ? 5 :
-    (primary + (i >= 17 && i % 3 === 0 ? 1 : 0)) % 4;
+  // Index 1 is the second Claude account (claude2); 5/6 are cursor/grok.
+  const a = i === 14 || i === 83 ? 5 : i === 23 || i === 99 ? 6 :
+    i % 7 === 3 ? 1 : [0, 2, 3, 4][(primary + (i >= 17 && i % 3 === 0 ? 1 : 0)) % 4];
   const minutes = [2, 14, 38, 62, 125, 181, 265, 360, 480, 655, 844, 1110][i] ?? 1450 + (i - 12) * 310;
   sessions.push({
     summary: createSummary(i, a, base - minutes * 60000),

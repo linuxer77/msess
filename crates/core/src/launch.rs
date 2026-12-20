@@ -54,24 +54,43 @@ fn set_path(path: &str) {
     unsafe { std::env::set_var("PATH", path) };
 }
 
-/// Run `argv` in a new terminal window, starting in `cwd`. `preferred` names a
+/// Run `argv` in a new terminal window, starting in `cwd`, with `env` set
+/// (e.g. `CLAUDE_CONFIG_DIR` for a second Claude account). `preferred` names a
 /// terminal to try first (a binary on Linux/Windows; `Terminal` or `iTerm` on
 /// macOS). Returns the terminal used.
 ///
 /// # Errors
 /// When no supported terminal could be started.
-pub fn open_in_terminal(argv: &[String], cwd: Option<&str>, preferred: Option<&str>) -> Result<String> {
+pub fn open_in_terminal(
+    argv: &[String],
+    cwd: Option<&str>,
+    env: &[(String, String)],
+    preferred: Option<&str>,
+) -> Result<String> {
     if argv.is_empty() {
         return Err(Error::Launch("nothing to run".into()));
     }
     let cwd = cwd.filter(|c| std::path::Path::new(c).is_dir());
+    // Unix: `env K=V cmd …` works in every shell (sh, zsh, fish) and survives
+    // the hop through Terminal.app/iTerm. Windows sets it inside cmd instead.
+    #[cfg(not(target_os = "windows"))]
+    let argv: Vec<String> = if env.is_empty() {
+        argv.to_vec()
+    } else {
+        std::iter::once("env".to_string())
+            .chain(env.iter().map(|(k, v)| format!("{k}={v}")))
+            .chain(argv.iter().cloned())
+            .collect()
+    };
+    #[cfg(not(target_os = "windows"))]
+    let argv = argv.as_slice();
     #[cfg(target_os = "macos")]
     {
         macos(argv, cwd, preferred)
     }
     #[cfg(target_os = "windows")]
     {
-        windows(argv, cwd, preferred)
+        windows(argv, cwd, env, preferred)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -104,8 +123,16 @@ fn macos(argv: &[String], cwd: Option<&str>, preferred: Option<&str>) -> Result<
 }
 
 #[cfg(target_os = "windows")]
-fn windows(argv: &[String], cwd: Option<&str>, preferred: Option<&str>) -> Result<String> {
+fn windows(argv: &[String], cwd: Option<&str>, env: &[(String, String)], preferred: Option<&str>) -> Result<String> {
     let dir = cwd.map(str::to_string).or_else(|| std::env::home_dir().map(|h| h.to_string_lossy().into_owned()));
+    // `cmd /k set "K=V" && agent …`: Windows Terminal may hand the tab to an
+    // existing window that wouldn't inherit our environment, so set it inline.
+    let mut line: Vec<String> = Vec::new();
+    for (k, v) in env {
+        line.extend(["set".to_string(), format!("{k}={v}"), "&&".to_string()]);
+    }
+    line.extend(argv.iter().cloned());
+    let argv = line.as_slice();
     let wt = preferred.filter(|p| !p.is_empty()).unwrap_or("wt");
     if find_on_path(wt).is_some() {
         let mut cmd = Command::new(wt);

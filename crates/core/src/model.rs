@@ -7,8 +7,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInfo {
-    /// Stable id: `claude_code`, `codex`, `opencode`, `antigravity`, …
+    /// Stable id: `claude_code`, `codex`, `opencode`, `antigravity`, … or
+    /// `claude_code:<account>` for an extra Claude Code account.
     pub id: String,
+    /// The agent kind (`claude_code` for every Claude account).
+    pub harness: String,
+    /// Account label for extra accounts (e.g. `claude2`), else none.
+    pub account: Option<String>,
     pub name: String,
     /// Sessions can be moved into this agent.
     pub writable: bool,
@@ -37,7 +42,11 @@ pub struct ProjectInfo {
 pub struct SessionSummary {
     /// Opaque, unique handle for every other call. Not the agent's id.
     pub key: String,
+    /// Source id: the agent, or `claude_code:<account>`.
     pub agent: String,
+    /// The agent kind (`claude_code` for every Claude account).
+    pub harness: String,
+    pub account: Option<String>,
     /// The agent's own session id.
     pub id: String,
     pub title: Option<String>,

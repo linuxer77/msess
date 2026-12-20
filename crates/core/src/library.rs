@@ -9,7 +9,7 @@ use txcript::local::{self, Session};
 use txcript::search::{DocKey, Extracted, Query, Scan};
 use txcript::{Common, HarnessId, Span, Transcript};
 
-use crate::agents::{self, AGENTS};
+use crate::agents::{self, Source};
 use crate::error::{Error, Result};
 use crate::model::{
     AgentInfo, BlockView, ContentHit, HitLine, MessageItem, Page, ProjectInfo, SessionDetail,
@@ -25,7 +25,11 @@ pub const MAX_PAGE: usize = 500;
 const FILES_TOUCHED: usize = 40;
 
 pub struct Library {
+    /// Every agent and agent account sessions can come from or go to.
+    sources: Vec<Source>,
     sessions: Vec<Session>,
+    /// `origin[i]` indexes `sources` for `sessions[i]`.
+    origin: Vec<usize>,
     keys: HashMap<String, usize>,
     cache: Mutex<VecDeque<(String, Arc<Transcript<Common>>)>>,
     scanned_at: DateTime<Utc>,
@@ -57,19 +61,31 @@ impl Library {
     /// Discover every local session. Metadata only; cheap enough to rerun.
     #[must_use]
     pub fn scan() -> Self {
-        let mut sessions: Vec<Session> = local::discover()
+        let sources = agents::sources();
+        // Default stores (one per agent) come from txcript's discovery; extra
+        // Claude Code accounts are listed from their own projects roots.
+        let mut found: Vec<(Session, usize)> = local::discover()
             .into_iter()
-            .filter(|s| agents::spec(s.harness).is_some())
+            .filter_map(|s| {
+                let src = sources.iter().position(|x| x.harness == s.harness && x.config_dir.is_none())?;
+                Some((s, src))
+            })
             .collect();
-        let needs_codex = sessions.iter().any(|s| s.harness == HarnessId::Codex && s.meta.title.is_none());
+        for (i, src) in sources.iter().enumerate() {
+            if let Some(root) = src.projects_root() {
+                found.extend(local::discover_claude_code_at(&root).into_iter().map(|s| (s, i)));
+            }
+        }
+        let needs_codex = found.iter().any(|(s, _)| s.harness == HarnessId::Codex && s.meta.title.is_none());
         let codex_names = if needs_codex { titles::codex_thread_names() } else { HashMap::new() };
-        for s in &mut sessions {
+        for (s, _) in &mut found {
             s.meta.title = s.meta.title.as_deref().and_then(titles::clean);
             if s.meta.title.is_none() && s.harness == HarnessId::Codex {
                 s.meta.title = codex_names.get(&s.meta.id).cloned();
             }
         }
-        sessions.sort_by_key(|s| std::cmp::Reverse(last_active(s)));
+        found.sort_by_key(|(s, _)| std::cmp::Reverse(last_active(s)));
+        let (sessions, origin): (Vec<Session>, Vec<usize>) = found.into_iter().unzip();
         let mut keys = HashMap::with_capacity(sessions.len());
         for (i, s) in sessions.iter().enumerate() {
             let mut key = key_of(s);
@@ -78,7 +94,15 @@ impl Library {
             }
             keys.insert(key, i);
         }
-        Self { sessions, keys, cache: Mutex::new(VecDeque::new()), scanned_at: Utc::now(), derived: HashMap::new() }
+        Self {
+            sources,
+            sessions,
+            origin,
+            keys,
+            cache: Mutex::new(VecDeque::new()),
+            scanned_at: Utc::now(),
+            derived: HashMap::new(),
+        }
     }
 
     /// Re-discover, keeping cached transcripts whose sessions still exist.
@@ -110,6 +134,29 @@ impl Library {
         self.keys.get(key).copied().ok_or_else(|| Error::NotFound(key.to_string()))
     }
 
+    fn source_of(&self, i: usize) -> &Source {
+        &self.sources[self.origin[i]]
+    }
+
+    /// The source (agent or account) with this id.
+    ///
+    /// # Errors
+    /// When no source has that id.
+    pub fn source(&self, id: &str) -> Result<&Source> {
+        self.sources.iter().find(|s| s.id == id).ok_or_else(|| Error::UnknownAgent(id.to_string()))
+    }
+
+    /// argv + environment that resume session `session_id` in source `agent`.
+    ///
+    /// # Errors
+    /// When the source is unknown.
+    pub fn resume_in(&self, agent: &str, session_id: &str) -> Result<(Vec<String>, Vec<(String, String)>)> {
+        let src = self.source(agent)?;
+        let (bin, mut args) = local::resume_command(src.harness, session_id);
+        args.insert(0, bin);
+        Ok((args, src.env()))
+    }
+
     fn key_at(&self, i: usize) -> String {
         self.keys.iter().find(|(_, v)| **v == i).map(|(k, _)| k.clone()).unwrap_or_default()
     }
@@ -118,9 +165,12 @@ impl Library {
         let s = &self.sessions[i];
         let m = &s.meta;
         let title = m.title.clone().or_else(|| self.derived.get(&key).cloned());
+        let src = self.source_of(i);
         SessionSummary {
             key,
-            agent: s.harness.as_str().to_string(),
+            agent: src.id.clone(),
+            harness: s.harness.as_str().to_string(),
+            account: src.account.clone(),
             id: m.id.clone(),
             title,
             cwd: m.cwd.clone(),
@@ -138,22 +188,28 @@ impl Library {
 
     #[must_use]
     pub fn agents(&self) -> Vec<AgentInfo> {
-        let mut counts: HashMap<HarnessId, usize> = HashMap::new();
-        for s in &self.sessions {
-            *counts.entry(s.harness).or_default() += 1;
+        let mut counts = vec![0usize; self.sources.len()];
+        for &o in &self.origin {
+            counts[o] += 1;
         }
-        AGENTS
+        self.sources
             .iter()
-            .filter_map(|spec| {
-                let count = counts.get(&spec.id).copied().unwrap_or(0);
+            .enumerate()
+            .filter_map(|(i, src)| {
+                let spec = src.spec();
+                let count = counts[i];
                 let installed = spec.binary.is_some_and(agents::on_path);
-                (spec.primary || count > 0 || installed).then(|| AgentInfo {
-                    id: spec.id.as_str().to_string(),
-                    name: spec.name.to_string(),
+                // Extra accounts exist because their folder does: always list them.
+                let primary = spec.primary || src.account.is_some();
+                (primary || count > 0).then(|| AgentInfo {
+                    id: src.id.clone(),
+                    harness: src.harness.as_str().to_string(),
+                    account: src.account.clone(),
+                    name: src.name.clone(),
                     writable: spec.writable,
                     installed,
                     session_count: count,
-                    primary: spec.primary,
+                    primary,
                 })
             })
             .collect()
@@ -162,9 +218,9 @@ impl Library {
     #[must_use]
     pub fn projects(&self) -> Vec<ProjectInfo> {
         let mut by_cwd: HashMap<&str, ProjectInfo> = HashMap::new();
-        for s in &self.sessions {
+        for (i, s) in self.sessions.iter().enumerate() {
             let Some(cwd) = s.meta.cwd.as_deref().filter(|c| !c.is_empty()) else { continue };
-            let agent = s.harness.as_str();
+            let agent = self.source_of(i).id.as_str();
             let active = last_active(s);
             let p = by_cwd.entry(cwd).or_insert_with(|| ProjectInfo {
                 path: cwd.to_string(),
@@ -198,7 +254,7 @@ impl Library {
             .filter(|&i| {
                 let s = &self.sessions[i];
                 let m = &s.meta;
-                agent.is_none_or(|a| s.harness.as_str() == a)
+                agent.is_none_or(|a| self.source_of(i).id == a)
                     && project.is_none_or(|p| m.cwd.as_deref() == Some(p))
                     && needle.as_deref().is_none_or(|n| {
                         hit(m.title.as_deref(), n)
@@ -207,7 +263,7 @@ impl Library {
                             || hit(Some(&m.id), n)
                             || hit(m.git_branch.as_deref(), n)
                             || hit(m.model.as_deref(), n)
-                            || hit(Some(agents::display_name(s.harness)), n)
+                            || hit(Some(&self.source_of(i).name), n)
                     })
             })
             .collect();
@@ -237,11 +293,13 @@ impl Library {
     ///
     /// # Errors
     /// When the key is unknown.
-    pub fn resume_argv(&self, key: &str) -> Result<(Vec<String>, Option<String>)> {
-        let s = &self.sessions[self.index(key)?];
-        let (bin, mut args) = local::resume_command(s.harness, &s.meta.id);
-        args.insert(0, bin);
-        Ok((args, s.meta.cwd.clone()))
+    /// argv, cwd, and environment (e.g. `CLAUDE_CONFIG_DIR` for a second
+    /// Claude account) that resume a session in its own agent.
+    pub fn resume_argv(&self, key: &str) -> Result<(Vec<String>, Option<String>, Vec<(String, String)>)> {
+        let i = self.index(key)?;
+        let s = &self.sessions[i];
+        let (argv, env) = self.resume_in(&self.source_of(i).id, &s.meta.id)?;
+        Ok((argv, s.meta.cwd.clone(), env))
     }
 
     // ── reading ─────────────────────────────────────────────────────────
@@ -392,7 +450,7 @@ impl Library {
             }
             found.push(ContentHit {
                 key: index_to_key.get(&i).map(|k| (*k).clone()).unwrap_or_default(),
-                agent: s.harness.as_str().to_string(),
+                agent: self.source_of(i).id.clone(),
                 title: s.meta.title.clone(),
                 project: s.meta.cwd.as_deref().map(project_name),
                 score: hit.score,
@@ -482,15 +540,18 @@ impl Library {
     /// splits a tool call from its result, or the target store refusing.
     pub fn transfer(&mut self, req: &TransferRequest) -> Result<TransferResult> {
         let i = self.index(&req.key)?;
-        let source = self.sessions[i].harness;
-        let target = agents::parse(&req.target)?;
-        let spec = agents::spec(target).ok_or_else(|| Error::UnknownAgent(req.target.clone()))?;
+        let from = self.source_of(i).id.clone();
+        let to = self.source(&req.target)?.clone();
+        let spec = to.spec();
         if !spec.writable {
-            return Err(Error::ReadOnly(spec.name.to_string()));
+            return Err(Error::ReadOnly(to.name.clone()));
         }
-        if target == source {
-            return Err(Error::SameAgent(spec.name.to_string()));
+        // Moving between two accounts of the same agent is fine; moving a
+        // session onto the very store it lives in is not.
+        if to.id == from {
+            return Err(Error::SameAgent(to.name.clone()));
         }
+        let target = to.harness;
 
         let t = self.transcript(&req.key)?;
         let mut common = match req.range {
@@ -504,9 +565,11 @@ impl Library {
         prepare_copy(&mut common, target);
         let cwd = common.meta.cwd.clone();
 
-        let written = local::write(target, &common, None)?;
-        let (bin, mut args) = local::resume_command(target, &written.id);
-        args.insert(0, bin);
+        let root = to.projects_root();
+        let written = local::write(target, &common, root.as_deref())?;
+        let (argv, env) = self.resume_in(&to.id, &written.id)?;
+        // Shown to the user as a copyable command: `VAR=value cmd …`.
+        let args: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).chain(argv).collect();
 
         let mut source_removed = false;
         if req.mode == TransferMode::Move {
@@ -515,14 +578,12 @@ impl Library {
         }
 
         self.rescan();
-        let key = self
-            .sessions
-            .iter()
-            .position(|s| s.harness == target && s.meta.id == written.id)
+        let key = (0..self.sessions.len())
+            .find(|&j| self.source_of(j).id == to.id && self.sessions[j].meta.id == written.id)
             .map(|j| self.key_at(j));
 
         Ok(TransferResult {
-            target: target.as_str().to_string(),
+            target: to.id.clone(),
             id: written.id,
             key,
             location: written.location.trim_matches('"').to_string(),

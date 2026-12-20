@@ -1,5 +1,9 @@
 <script lang="ts">
-  let { id, size = 18 }: { id: string; size?: number; } = $props();
+  let { id: source, size = 18 }: { id: string; size?: number; } = $props();
+  // `claude_code:claude2` → the Claude mark plus an account badge.
+  const id = $derived(source.split(':')[0]);
+  const account = $derived(source.split(':')[1] ?? '');
+  const badge = $derived(account ? (/\d$/.test(account) ? account.slice(-1) : account[0].toUpperCase()) : '');
 </script>
 
 <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -22,5 +26,9 @@
     <path d="M14 3a9 9 0 1 0 7 8M2 22 22 2M9 13l13-11-10 13"/>
   {:else}
     <text x="12" y="18" fill="currentColor" stroke="none" text-anchor="middle" font-size="17" font-weight="650">{id.slice(0,2).toUpperCase()}</text>
+  {/if}
+  {#if badge}
+    <rect x="13" y="13" width="11" height="11" fill="var(--bg, #000)" stroke="currentColor" stroke-width="1.5"/>
+    <text x="18.5" y="22.2" fill="currentColor" stroke="none" text-anchor="middle" font-size="9.5" font-weight="700" font-family="var(--mono, monospace)">{badge}</text>
   {/if}
 </svg>

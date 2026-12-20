@@ -202,6 +202,29 @@ pub fn discover_with(mut on_store: impl FnMut(HarnessId, usize)) -> Vec<Session>
 /// time, so ties go to the most recently modified file: the first copy of an
 /// id is the newest. A missing `updated_at` sorts after a known one; remaining
 /// ties keep discovery order (the sort is stable).
+/// Claude Code sessions under one specific projects root, such as a second
+/// account's `$CLAUDE_CONFIG_DIR/projects`, newest first. [`discover`] only
+/// sees the default root; callers that juggle several Claude config
+/// directories list the others with this. The sessions read, resume, and
+/// delete like any other Claude Code session (they're located by path).
+#[must_use]
+pub fn discover_claude_code_at(projects_root: &Path) -> Vec<Session> {
+    let store = claude_code::ClaudeStore::new(projects_root.to_path_buf());
+    let mut out: Vec<Session> = store
+        .discover()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| Session {
+            harness: HarnessId::ClaudeCode,
+            meta: d.meta,
+            updated_at: file_mtime(&d.reference),
+            locator: Locator::Path(d.reference),
+        })
+        .collect();
+    sort_newest_first(&mut out);
+    out
+}
+
 fn sort_newest_first(sessions: &mut [Session]) {
     sessions.sort_by_key(|s| {
         (

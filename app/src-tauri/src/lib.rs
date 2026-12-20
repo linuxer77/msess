@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 
 use msess_core::{
     AgentInfo, ContentHit, Error, Library, MessageItem, Page, ProjectInfo, SessionDetail, SessionQuery,
-    SessionSummary, TransferRequest, TransferResult, agents, launch,
+    SessionSummary, TransferRequest, TransferResult, launch,
 };
 use serde::{Deserialize, Serialize};
 use msess_core::titles::{self, TitleCache};
@@ -218,8 +218,8 @@ async fn transfer(state: State<'_, AppState>, request: TransferRequest) -> CmdRe
 async fn open_session(state: State<'_, AppState>, key: String) -> CmdResult<String> {
     let terminal = preferred_terminal(&state);
     read(&state, move |l| {
-        let (argv, cwd) = l.resume_argv(&key)?;
-        launch::open_in_terminal(&argv, cwd.as_deref(), terminal.as_deref())
+        let (argv, cwd, env) = l.resume_argv(&key)?;
+        launch::open_in_terminal(&argv, cwd.as_deref(), &env, terminal.as_deref())
     })
     .await
 }
@@ -233,15 +233,12 @@ async fn open_agent_session(
     id: String,
     cwd: Option<String>,
 ) -> CmdResult<String> {
-    let harness = agents::parse(&agent)?;
     let terminal = preferred_terminal(&state);
-    tauri::async_runtime::spawn_blocking(move || {
-        let (bin, mut args) = msess_core::resume_command(harness, &id);
-        args.insert(0, bin);
-        launch::open_in_terminal(&args, cwd.as_deref(), terminal.as_deref())
+    read(&state, move |l| {
+        let (argv, env) = l.resume_in(&agent, &id)?;
+        launch::open_in_terminal(&argv, cwd.as_deref(), &env, terminal.as_deref())
     })
     .await
-    .map_err(|e| Error::Internal(e.to_string()))?
 }
 
 #[tauri::command]
